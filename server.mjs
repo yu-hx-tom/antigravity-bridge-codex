@@ -38,8 +38,7 @@ import {
   parseCustomIspText,
   parseCustomNodesList,
   isValidWorkingNode,
-  parseClashYamlProxies,
-  parseSubscriptionContent,
+  parseSubscriptionDocument,
   scanLocalClashProfiles,
   scanLocalSubscriptionUrls,
   pickRecommendedNodes,
@@ -52,7 +51,9 @@ import {
   inspectXiyouPreferences,
 } from "./subscription.mjs";
 import { globalTelemetryCollector, extractOutputTokenUsage, estimateOutputTokensFromText } from "./telemetry.mjs";
+import { redactSensitive as redact } from "./security.mjs";
 import { parseXiyouPreferences } from "./xiyou-runtime.mjs";
+import { EmbeddedMihomo, isUsableMihomoSource } from "./mihomo-core.mjs";
 
 const execFileAsync = promisify(execFile);
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -61,6 +62,11 @@ const CLIPROXY_LOCK_PATH = path.join(ROOT, "cliproxy.lock.json");
 const APP_VERSION = "0.5.0";
 const UI_HOST = "127.0.0.1";
 const UI_PORT = Number(process.env.BRIDGE_PORT || 8787);
+const MIHOMO_CONTROLLER_PORT = 19090;
+const DEFAULT_CHANNEL_LIMIT = 5;
+const MAX_CHANNEL_LIMIT = 50;
+const DEFAULT_CHANNEL_START_PORT = 17892;
+const RESERVED_CHANNEL_PORTS = new Set([UI_PORT, 8317, MIHOMO_CONTROLLER_PORT]);
 const DATA_DIR = path.resolve(
   process.env.BRIDGE_DATA_DIR
     || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "AntigravityCodexBridge"),
@@ -75,6 +81,9 @@ const CODEX_HOME_DIR = path.join(DATA_DIR, "codex-home");
 const ACTIVE_BACKUP_ROOT = path.join(DATA_DIR, "backups", "codex-live");
 const CODEX_LAUNCHER_PATH = path.join(DATA_DIR, "launch-codex-api-service.cmd");
 const CODEX_LAUNCHER_PS1_PATH = path.join(DATA_DIR, "launch-codex-api-service.ps1");
+const MIHOMO_DIR = path.join(DATA_DIR, "mihomo");
+const MIHOMO_SOURCE_PATH = path.join(MIHOMO_DIR, "source.yaml");
+const embeddedMihomo = new EmbeddedMihomo({ rootDir: ROOT, dataDir: MIHOMO_DIR, controllerPort: MIHOMO_CONTROLLER_PORT });
 
 const runtime = {
   settings: null,
@@ -120,6 +129,42 @@ function detectCodexHome() {
   return path.join(os.homedir(), ".codex");
 }
 
+export function planChannelPorts({ channelLimit = DEFAULT_CHANNEL_LIMIT, manualPorts = [] } = {}) {
+  const limit = Number(channelLimit);
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_CHANNEL_LIMIT) {
+    throw new Error(`独立通道数量必须在 1～${MAX_CHANNEL_LIMIT} 之间`);
+  }
+
+  const rawPorts = Array.isArray(manualPorts)
+    ? manualPorts
+    : String(manualPorts || "").split(/[,\s;，；]+/).filter(Boolean);
+  const parsedPorts = rawPorts.map(Number);
+  if (parsedPorts.some((port) => !Number.isInteger(port) || port < 1024 || port > 65535)) {
+    throw new Error("手动端口必须是 1024～65535 之间的整数");
+  }
+  if (new Set(parsedPorts).size !== parsedPorts.length) {
+    throw new Error("手动端口不能重复");
+  }
+  const reservedPort = parsedPorts.find((port) => RESERVED_CHANNEL_PORTS.has(port));
+  if (reservedPort) {
+    throw new Error(`端口 ${reservedPort} 已被 Bridge 或 Mihomo 保留`);
+  }
+  if (parsedPorts.length > limit) {
+    throw new Error(`手动端口数量不能超过通道上限 ${limit}`);
+  }
+
+  const channelPorts = [...parsedPorts];
+  const usedPorts = new Set(channelPorts);
+  for (let port = DEFAULT_CHANNEL_START_PORT; channelPorts.length < limit && port <= 65535; port += 1) {
+    if (RESERVED_CHANNEL_PORTS.has(port) || usedPorts.has(port)) continue;
+    channelPorts.push(port);
+    usedPorts.add(port);
+  }
+  if (channelPorts.length !== limit) throw new Error("可用本地端口不足，无法生成独立通道计划");
+
+  return { channelLimit: limit, manualPorts: parsedPorts, channelPorts };
+}
+
 function defaultSettings() {
   return {
     proxyPort: 8317,
@@ -133,7 +178,11 @@ function defaultSettings() {
     accountProxies: {},
     networkSettings: {
       mode: "isolated",
-      backend: "xiyouyun",
+      backend: "embedded-mihomo",
+      backendChoiceVersion: 1,
+      channelLimit: DEFAULT_CHANNEL_LIMIT,
+      manualPorts: [],
+      channelPorts: planChannelPorts().channelPorts,
       subscriptionUrl: "",
       customIspText: "",
       customNodes: [],
@@ -180,12 +229,45 @@ async function saveSettings() {
   await writeJson(SETTINGS_PATH, runtime.settings);
 }
 
+export function shouldMigrateLegacyBackend({ mihomoInstalled = false, backend = "", backendChoiceVersion = 0, activationState = "" } = {}) {
+  return Boolean(mihomoInstalled)
+    && Number(backendChoiceVersion || 0) < 1
+    && backend !== "embedded-mihomo"
+    && activationState !== "active";
+}
+
+async function rememberMihomoSource(sourceText, parsedNodes = []) {
+  if (!isUsableMihomoSource(sourceText)) {
+    await fs.rm(MIHOMO_SOURCE_PATH, { force: true }).catch(() => {});
+    runtime.sourceSnapshot = null;
+    return false;
+  }
+  await fs.mkdir(MIHOMO_DIR, { recursive: true });
+  await atomicWrite(MIHOMO_SOURCE_PATH, String(sourceText));
+  await fs.chmod(MIHOMO_SOURCE_PATH, 0o600).catch(() => {});
+  runtime.sourceSnapshot = {
+    sourceHash: crypto.createHash("sha256").update(String(sourceText), "utf8").digest("hex"),
+    createdAt: new Date().toISOString(),
+    parsedNodes,
+  };
+  return true;
+}
+
+async function readMihomoSource() {
+  try {
+    const text = await fs.readFile(MIHOMO_SOURCE_PATH, "utf8");
+    if (isUsableMihomoSource(text)) return text;
+  } catch {}
+  throw new Error("缺少可供内置 Mihomo 使用的完整 Clash YAML。请先重新解析一次订阅链接");
+}
+
 async function initialize() {
   await Promise.all([
     fs.mkdir(DATA_DIR, { recursive: true }),
     fs.mkdir(AUTH_DIR, { recursive: true }),
     fs.mkdir(BIN_DIR, { recursive: true }),
     fs.mkdir(CODEX_HOME_DIR, { recursive: true }),
+    fs.mkdir(MIHOMO_DIR, { recursive: true }),
   ]);
   const stored = await readJson(SETTINGS_PATH, {});
   const defaults = defaultSettings();
@@ -200,16 +282,34 @@ async function initialize() {
     managementKey: stored.managementKey || defaults.managementKey,
     uiKey: stored.uiKey || defaults.uiKey,
   };
-  if (runtime.settings.networkSettings.backend === "embedded-mihomo") {
+  if (!["xiyouyun", "embedded-mihomo"].includes(runtime.settings.networkSettings.backend)) {
+    runtime.settings.networkSettings.backend = "embedded-mihomo";
+  }
+  try {
+    Object.assign(runtime.settings.networkSettings, planChannelPorts(runtime.settings.networkSettings));
+  } catch {
+    Object.assign(runtime.settings.networkSettings, planChannelPorts());
+  }
+  const storedNetworkSettings = stored.networkSettings || {};
+  if (shouldMigrateLegacyBackend({
+    mihomoInstalled: Boolean(embeddedMihomo.binaryPath),
+    backend: runtime.settings.networkSettings.backend,
+    backendChoiceVersion: storedNetworkSettings.backendChoiceVersion,
+    activationState: runtime.settings.networkSettings.activation?.state,
+  })) {
+    runtime.settings.networkSettings.backend = "embedded-mihomo";
     runtime.settings.networkSettings.egressPlan = [];
     runtime.settings.networkSettings.pendingEgressPlan = [];
     runtime.settings.networkSettings.activation = { ...defaults.networkSettings.activation };
   }
-  if (runtime.settings.networkSettings.activation?.state === "prepared") {
+  if (embeddedMihomo.binaryPath) runtime.settings.networkSettings.backendChoiceVersion = 1;
+  const activationState = runtime.settings.networkSettings.activation?.state;
+  const interruptedEmbedded = runtime.settings.networkSettings.backend === "embedded-mihomo"
+    && ["prepared", "awaiting_save", "waiting_restart"].includes(activationState);
+  if (activationState === "prepared" || interruptedEmbedded) {
     runtime.settings.networkSettings.pendingEgressPlan = [];
     runtime.settings.networkSettings.activation = { ...defaults.networkSettings.activation };
   }
-  runtime.settings.networkSettings.backend = "xiyouyun";
   runtime.egressPlan = Array.isArray(runtime.settings.networkSettings.egressPlan)
     ? runtime.settings.networkSettings.egressPlan
     : [];
@@ -219,17 +319,6 @@ async function initialize() {
   runtime.quotas = await readJson(QUOTA_CACHE_PATH, {});
   await saveSettings();
   await recoverInterruptedTakeover();
-}
-
-function redact(value) {
-  return String(value)
-    .replace(/(authorization[:=]\s*bearer\s+)[^\s"']+/gi, "$1[redacted]")
-    .replace(/("(?:access_token|refresh_token|id_token)"\s*:\s*")[^"]+/gi, "$1[redacted]")
-    .replace(/([?&](?:code|token)=)[^&\s]+/gi, "$1[redacted]")
-    .replace(/("(?:password|username|proxy_url)"\s*:\s*")[^"]+/gi, "$1[redacted]")
-    .replace(/\bag(?:c|m|ui)_[A-Za-z0-9_-]+\b/g, "[redacted-key]")
-    .replace(/\b[A-Z]:\\Users\\[^\\\s]+/gi, "%USERPROFILE%")
-    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "[redacted-email]");
 }
 
 function publicEgressPlan(plan = []) {
@@ -249,6 +338,8 @@ function publicNetworkSettings(settings = {}) {
     ...settings,
     accountSettings,
     egressPlan: undefined,
+    mihomoInstalled: Boolean(embeddedMihomo.binaryPath),
+    mihomoSourceAvailable: fsSync.existsSync(MIHOMO_SOURCE_PATH),
   };
 }
 
@@ -314,9 +405,9 @@ function findOnPath(names) {
 
 function detectProxyBinary() {
   const candidates = [
-    runtime.settings.proxyBinary,
-    path.join(BIN_DIR, "cli-proxy-api.exe"),
     path.join(ROOT, "bin", "cli-proxy-api.exe"),
+    path.join(BIN_DIR, "cli-proxy-api.exe"),
+    runtime.settings.proxyBinary,
     findOnPath(["cli-proxy-api.exe", "CLIProxyAPI.exe", "cliproxyapi.exe"]),
   ].filter(Boolean);
   return candidates.find((candidate) => fsSync.existsSync(candidate)) || "";
@@ -348,6 +439,7 @@ async function getPinnedRelease(architecture) {
     asset: {
       name,
       browser_download_url: `https://github.com/${lock.repository}/releases/download/${lock.tag}/${name}`,
+      digest: assetLock.archiveSha256 ? `sha256:${assetLock.archiveSha256.toLowerCase()}` : "",
       binarySha256: assetLock.binarySha256.toLowerCase(),
     },
   };
@@ -412,14 +504,14 @@ async function installProxy() {
   }
 }
 
-async function canConnect(port) {
+async function canConnect(port, timeoutMs = 700) {
   return new Promise((resolve) => {
     const socket = net.createConnection({ host: "127.0.0.1", port });
     const finish = (value) => {
       socket.destroy();
       resolve(value);
     };
-    socket.setTimeout(700);
+    socket.setTimeout(timeoutMs);
     socket.once("connect", () => finish(true));
     socket.once("timeout", () => finish(false));
     socket.once("error", () => finish(false));
@@ -489,8 +581,12 @@ async function startProxy() {
   if (await proxyHealth()) return { running: true, managed: Boolean(runtime.proxyProcess), reused: true };
   if (runtime.proxyStarting) throw new Error("核心正在启动，请稍候");
   if (await canConnect(runtime.settings.proxyPort)) throw new Error(`端口 ${runtime.settings.proxyPort} 已被其他程序占用`);
-  const binary = detectProxyBinary();
-  if (!binary) throw new Error("尚未安装 CLIProxyAPI 核心，请先点击“安装核心”或填写核心路径");
+  const compatibility = await inspectProxyCompatibility(true);
+  if (!compatibility.installed) throw new Error("发布包缺少固定版本的 CLIProxyAPI 核心，请重新安装完整发布包");
+  if (!compatibility.compatible) {
+    throw new Error(`CLIProxyAPI 完整性校验失败，拒绝启动（需要 ${compatibility.expectedSha256 || "锁定版本"}，实际 ${compatibility.binarySha256 || "未知"}）`);
+  }
+  const binary = compatibility.binaryPath;
 
   runtime.proxyStarting = true;
   try {
@@ -565,19 +661,22 @@ async function inspectProxyCompatibility(force = false) {
     return value;
   }
   const binarySha256 = await hashFile(binaryPath);
+  const expectedSha256 = lock?.assets?.[architecture]?.binarySha256?.toLowerCase() || null;
   let output = "";
-  try {
-    const result = await execFileAsync(binaryPath, ["-h"], { windowsHide: true, timeout: 5_000 });
-    output = `${result.stdout || ""}\n${result.stderr || ""}`;
-  } catch (error) {
-    output = `${error.stdout || ""}\n${error.stderr || ""}`;
+  if (expectedSha256 && binarySha256 === expectedSha256) {
+    try {
+      const result = await execFileAsync(binaryPath, ["-h"], { windowsHide: true, timeout: 5_000 });
+      output = `${result.stdout || ""}\n${result.stderr || ""}`;
+    } catch (error) {
+      output = `${error.stdout || ""}\n${error.stderr || ""}`;
+    }
   }
   const installedVersion = output.match(/CLIProxyAPI Version:\s*([^,\s]+)/i)?.[1] || null;
   const installedCommit = output.match(/Commit:\s*([^,\s]+)/i)?.[1] || null;
-  const expectedSha256 = lock?.assets?.[architecture]?.binarySha256?.toLowerCase() || null;
   const value = {
     installed: true,
     compatible: Boolean(expectedSha256 && binarySha256 === expectedSha256),
+    binaryPath,
     pinnedVersion: lock?.version || null,
     pinnedCommit: lock?.commit || null,
     installedVersion,
@@ -988,6 +1087,36 @@ async function setAccountProxyUrl(account, port = 0) {
   return authFilePath;
 }
 
+export function findBindingTarget(activePlan = [], binding = {}) {
+  const stableId = String(binding?.egressId || "");
+  if (stableId) {
+    return activePlan.find((item) => String(item.egressId || item.fingerprint || "") === stableId) || null;
+  }
+  const legacyName = String(binding?.name || "").trim();
+  if (!legacyName) return null;
+  return activePlan.find((item) => item.name === legacyName || item.proxyName === legacyName) || null;
+}
+
+async function reconcileAccountProxyBindings(activePlan = []) {
+  const bindings = runtime.settings.accountProxies || {};
+  const accounts = await getAccounts(true).catch(() => []);
+  for (const [accountKey, binding] of Object.entries(bindings)) {
+    const target = findBindingTarget(activePlan, binding);
+    const account = accounts.find((item) => accountIdentityKeys(item).includes(accountKey.toLowerCase()))
+      || { name: accountKey, email: accountKey, id: accountKey };
+    if (!target) {
+      delete bindings[accountKey];
+      await setAccountProxyUrl(account, 0).catch(() => {});
+      addLog("account", `节点计划已变化，已安全清除账号 ${accountKey} 的旧出口绑定`, "warn");
+      continue;
+    }
+    binding.egressId = target.egressId || target.fingerprint || "";
+    binding.port = Number(target.port);
+    binding.name = target.name;
+    await setAccountProxyUrl(account, binding.port).catch(() => {});
+  }
+}
+
 async function applyAccountRouting() {
   if (!await proxyHealth()) return;
   const accounts = await getAccounts(true);
@@ -1060,14 +1189,19 @@ async function detectActiveProxyPort() {
   return 7888;
 }
 
-async function fetchSubscriptionText(url, userAgent = "ClashMeta/v1.18.0 (XiyouYun)") {
+export async function fetchSubscriptionText(url, userAgent = "ClashMeta/v1.18.0 (XiyouYun)") {
   let directError = null;
   try {
     const response = await fetch(url, {
       headers: { "User-Agent": userAgent },
+      redirect: "follow",
       signal: AbortSignal.timeout(12_000),
     });
-    if (response.ok) return await response.text();
+    if (response.ok) {
+      const text = await response.text();
+      if (!text.trim()) throw new Error("订阅响应为空");
+      return text;
+    }
     directError = new Error(`HTTP ${response.status} ${response.statusText}`);
   } catch (error) {
     directError = error;
@@ -1093,7 +1227,7 @@ async function fetchSubscriptionText(url, userAgent = "ClashMeta/v1.18.0 (XiyouY
       timeout: 15_000,
       windowsHide: true,
     });
-    if (stdout) return stdout;
+    if (stdout?.trim()) return stdout;
     throw new Error("订阅响应为空");
   } catch (proxyError) {
     const directMessage = directError?.message || "未知错误";
@@ -1106,8 +1240,15 @@ async function fetchFirstValidSubscription(urls = []) {
   for (const url of [...new Set(urls.filter(Boolean))]) {
     try {
       const text = await fetchSubscriptionText(url);
-      const parsedNodes = parseSubscriptionContent(text);
-      if (parsedNodes.length > 0) return { url, text, parsedNodes };
+      const document = parseSubscriptionDocument(text);
+      if (document.nodes.length > 0) {
+        return {
+          url,
+          text: document.sourceText,
+          parsedNodes: document.nodes,
+          format: document.format,
+        };
+      }
       lastError = new Error("订阅响应中没有可解析节点");
     } catch (error) {
       lastError = error;
@@ -1119,13 +1260,15 @@ async function fetchFirstValidSubscription(urls = []) {
 
 async function loadLocalSessionNodes() {
   const profileNodes = scanLocalClashProfiles();
-  if (profileNodes.length > 0) return { parsedNodes: profileNodes, subscriptionUrl: "", source: "local-profile" };
+  if (profileNodes.length > 0) {
+    return { parsedNodes: profileNodes, subscriptionUrl: "", source: "local-profile", sourceText: findLocalRawProfileContent() };
+  }
 
   const sessionUrls = scanLocalSubscriptionUrls();
   if (sessionUrls.length === 0) return { parsedNodes: [], subscriptionUrl: "", source: "none" };
   try {
     const fetched = await fetchFirstValidSubscription(sessionUrls);
-    return { parsedNodes: fetched.parsedNodes, subscriptionUrl: fetched.url, source: "local-session" };
+    return { parsedNodes: fetched.parsedNodes, subscriptionUrl: fetched.url, source: "local-session", sourceText: fetched.text };
   } catch {
     return { parsedNodes: [], subscriptionUrl: "", source: "none" };
   }
@@ -1211,22 +1354,37 @@ function readXiyouControllerConfig() {
   return null;
 }
 
-async function probeXiyouNodeDelay(proxyName, timeoutMs = 5000, controller = readXiyouControllerConfig()) {
-  if (!controller || !proxyName) return { ok: false, unavailable: true, error: "西游云测速接口不可用" };
+export const CANDIDATE_DELAY_URL = "https://g.cn/generate_204";
 
-  for (const target of ["https://www.gstatic.com/generate_204", "https://cp.cloudflare.com/generate_204"]) {
-    try {
-      const endpoint = `${controller.baseUrl}/proxies/${encodeURIComponent(proxyName)}/delay?timeout=${timeoutMs}&url=${encodeURIComponent(target)}`;
-      const response = await fetch(endpoint, {
-        headers: controller.secret ? { Authorization: `Bearer ${controller.secret}` } : {},
-        signal: AbortSignal.timeout(timeoutMs + 1000),
-      });
-      const payload = await response.json().catch(() => ({}));
-      const delay = Number(payload.delay) || 0;
-      if (response.ok && delay > 0) return { ok: true, delay, target };
-    } catch {}
-  }
+async function probeControllerNodeDelay(proxyName, timeoutMs = 5000, controller = null) {
+  if (!controller || !proxyName) return { ok: false, unavailable: true, error: "内置 Mihomo 测速接口不可用" };
+
+  try {
+    const endpoint = `${controller.baseUrl}/proxies/${encodeURIComponent(proxyName)}/delay?timeout=${timeoutMs}&url=${encodeURIComponent(CANDIDATE_DELAY_URL)}`;
+    const response = await fetch(endpoint, {
+      headers: controller.secret ? { Authorization: `Bearer ${controller.secret}` } : {},
+      signal: AbortSignal.timeout(timeoutMs + 1000),
+    });
+    const payload = await response.json().catch(() => ({}));
+    const delay = Number(payload.delay) || 0;
+    if (response.ok && delay > 0) return { ok: true, delay, target: CANDIDATE_DELAY_URL };
+  } catch {}
   return { ok: false, error: "节点测速超时" };
+}
+
+function buildCustomMihomoProxies(nodes = [], relayNodeName = "") {
+  if (!relayNodeName) return [];
+  const proxies = [];
+  const usedNames = new Set();
+  for (const node of nodes.filter((item) => item?.isCustomIsp)) {
+    const name = String(node.name || "").trim();
+    if (!name || usedNames.has(name)) continue;
+    const [planItem] = buildPlanFromSelectedNodes([node], 17892, { relayNodeName });
+    if (!planItem?.sourceProxy) continue;
+    proxies.push({ ...planItem.sourceProxy, name });
+    usedNames.add(name);
+  }
+  return proxies;
 }
 
 export async function pingNodesList(nodes = [], { scope = "auto", persist = false } = {}) {
@@ -1235,7 +1393,24 @@ export async function pingNodesList(nodes = [], { scope = "auto", persist = fals
   let successCount = 0;
   let failedCount = 0;
   let inactiveCount = 0;
-  const controller = scope === "candidates" ? readXiyouControllerConfig() : null;
+  let controller = null;
+  const controllerKind = "mihomo-urltest";
+  const customProbeUnavailable = new Set();
+  if (scope === "candidates") {
+    const probeCandidates = [...runtime.candidateNodes, ...nodes];
+    const relay = selectSingaporeRelay(probeCandidates);
+    const customProxies = buildCustomMihomoProxies(probeCandidates, relay?.name || "");
+    if (!relay) {
+      for (const node of probeCandidates.filter((item) => item?.isCustomIsp)) {
+        customProbeUnavailable.add(String(node.id || node.name || node.port || ""));
+      }
+    }
+    const activePlan = runtime.settings?.networkSettings?.backend === "embedded-mihomo"
+      ? (runtime.egressPlan || [])
+      : [];
+    await embeddedMihomo.ensureProbe(await readMihomoSource(), customProxies, activePlan);
+    controller = { baseUrl: `http://127.0.0.1:${MIHOMO_CONTROLLER_PORT}`, secret: await embeddedMihomo.ensureSecret() };
+  }
 
   let nextIndex = 0;
   const worker = async () => {
@@ -1245,6 +1420,19 @@ export async function pingNodesList(nodes = [], { scope = "auto", persist = fals
       const n = nodes[index];
       const key = String(n.id || n.name || n.port || "");
       if (!key) continue;
+
+      if (customProbeUnavailable.has(key)) {
+        inactiveCount++;
+        results[key] = null;
+        measurements[key] = {
+          valueMs: null,
+          kind: controllerKind,
+          label: "缺少新加坡中转节点",
+          ok: false,
+          active: false,
+        };
+        continue;
+      }
 
       // 候选节点若已绑定独立 Listener，直接测这个 Listener 的真实代理全链路。
       const activeEgress = scope !== "candidates" && findActivatedEgress(n, runtime.egressPlan);
@@ -1258,7 +1446,7 @@ export async function pingNodesList(nodes = [], { scope = "auto", persist = fals
         measurements[key] = {
           valueMs: ok ? realChannelRtt : null,
           kind: "listener",
-          label: ok ? `全链路 ${realChannelRtt}ms` : "探测超时",
+          label: ok ? `通道全链路 ${realChannelRtt}ms` : "通道全链路超时",
           ok,
           active: true,
         };
@@ -1276,22 +1464,22 @@ export async function pingNodesList(nodes = [], { scope = "auto", persist = fals
         measurements[key] = {
           valueMs: ok ? realChannelRtt : null,
           kind: "listener",
-          label: ok ? `全链路 ${realChannelRtt}ms` : "探测超时",
+          label: ok ? `通道全链路 ${realChannelRtt}ms` : "通道全链路超时",
           ok,
           active: true,
         };
         continue;
       }
 
-      // 未激活节点借用西游云自己的 Controller URLTest；每批最多 5 个，绝不测 BGP 入口 TCP。
-      const nodeDelay = await probeXiyouNodeDelay(n.name, 5000, controller);
+      // 未激活节点通过内置 Mihomo 的 URLTest 测量；每批最多 5 个，绝不测 BGP 入口 TCP。
+      const nodeDelay = await probeControllerNodeDelay(n.name, 5000, controller);
       if (nodeDelay.ok) {
         successCount++;
         results[key] = nodeDelay.delay;
         measurements[key] = {
           valueMs: nodeDelay.delay,
-          kind: "xiyou-urltest",
-          label: `节点实测 ${nodeDelay.delay}ms`,
+          kind: controllerKind,
+          label: n.isCustomIsp ? `住宅完整链路 ${nodeDelay.delay}ms` : `节点延迟 ${nodeDelay.delay}ms`,
           ok: true,
           active: false,
         };
@@ -1301,8 +1489,8 @@ export async function pingNodesList(nodes = [], { scope = "auto", persist = fals
         results[key] = null;
         measurements[key] = {
           valueMs: null,
-          kind: "xiyou-urltest",
-          label: nodeDelay.error,
+          kind: controllerKind,
+          label: nodeDelay.unavailable ? nodeDelay.error : (n.isCustomIsp ? "住宅完整链路超时" : "节点延迟超时"),
           ok: false,
           active: false,
         };
@@ -1390,6 +1578,7 @@ async function loginAndFetchAccountSubscription({ apiBaseUrl, email, password })
         apiBaseUrl: normUrl,
         email,
         parsedNodes: localSession.parsedNodes,
+        sourceText: localSession.sourceText || "",
         warning: `官方提示：${errMsg}。已自动关联本地西游云已登录会话，载入 ${localSession.parsedNodes.length} 个节点。`,
       };
     }
@@ -1435,6 +1624,7 @@ async function loginAndFetchAccountSubscription({ apiBaseUrl, email, password })
     apiBaseUrl: normUrl,
     email,
     parsedNodes,
+    sourceText: fetchedSubscription?.text || findLocalRawProfileContent(),
   };
 }
 
@@ -1459,6 +1649,7 @@ async function fetchSubscriptionCandidateNodes(forceUrl = null, forceCustomIsp =
     try {
       const sessionResult = await fetchFirstValidSubscription([acc.subscriptionUrl]);
       parsedNodes = sessionResult.parsedNodes;
+      await rememberMihomoSource(sessionResult.text, parsedNodes);
       addLog("network", `已通过保存的西游云会话更新 ${parsedNodes.length} 个节点`);
     } catch (error) {
       fetchError = error.message;
@@ -1473,6 +1664,7 @@ async function fetchSubscriptionCandidateNodes(forceUrl = null, forceCustomIsp =
       });
       if (accRes.parsedNodes && accRes.parsedNodes.length > 0) {
         parsedNodes = accRes.parsedNodes;
+        await rememberMihomoSource(accRes.sourceText, parsedNodes);
         addLog("network", `已通过官方账号 (${acc.email}) 成功获取 ${parsedNodes.length} 个最新节点`);
       }
     } catch (eAcc) {
@@ -1486,15 +1678,7 @@ async function fetchSubscriptionCandidateNodes(forceUrl = null, forceCustomIsp =
     try {
       const fetched = await fetchFirstValidSubscription([url]);
       parsedNodes = fetched.parsedNodes;
-      if (fetched.text) {
-        runtime.sourceSnapshot = {
-          id: `snap_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`,
-          sourceText: fetched.text,
-          sourceHash: crypto.createHash("sha256").update(fetched.text, "utf8").digest("hex"),
-          createdAt: new Date().toISOString(),
-          parsedNodes,
-        };
-      }
+      await rememberMihomoSource(fetched.text, parsedNodes);
       addLog("network", `成功拉取订阅，解析到 ${parsedNodes.length} 个原始节点`);
     } catch (e) {
       fetchError = e.message;
@@ -1509,15 +1693,7 @@ async function fetchSubscriptionCandidateNodes(forceUrl = null, forceCustomIsp =
       if (localSession.parsedNodes.length > 0) {
         parsedNodes = localSession.parsedNodes;
         const localRaw = findLocalRawProfileContent();
-        if (localRaw) {
-          runtime.sourceSnapshot = {
-            id: `snap_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`,
-            sourceText: localRaw,
-            sourceHash: crypto.createHash("sha256").update(localRaw, "utf8").digest("hex"),
-            createdAt: new Date().toISOString(),
-            parsedNodes,
-          };
-        }
+        if (localRaw) await rememberMihomoSource(localRaw, parsedNodes);
         addLog("network", `已从本地 Clash/Follow 客户端配置文件中成功载入 ${parsedNodes.length} 个节点`);
       }
     } catch (e) {
@@ -1532,8 +1708,8 @@ async function fetchSubscriptionCandidateNodes(forceUrl = null, forceCustomIsp =
   }
   allCandidates.push(...parsedNodes);
 
-  // 自动排除不受支持地区（香港等），打标签并优选推荐 Top 5
-  const scoredNodes = pickRecommendedNodes(allCandidates, 5);
+  // 自动排除不受支持地区（香港等），推荐数量跟随当前通道上限
+  const scoredNodes = pickRecommendedNodes(allCandidates, Number(netSettings.channelLimit) || DEFAULT_CHANNEL_LIMIT);
   runtime.candidateNodes = scoredNodes;
   const syncedAt = new Date().toISOString();
   runtime.settings.networkSettings = {
@@ -1554,7 +1730,7 @@ async function fetchSubscriptionCandidateNodes(forceUrl = null, forceCustomIsp =
     supportedCount: scoredNodes.length,
     recommendedCount: scoredNodes.filter((n) => n.recommended).length,
     isFallback,
-    fetchError: isFallback ? (fetchError || "没有从官网、订阅链接或本地登录会话读取到真实节点") : "",
+    fetchError: isFallback ? redact(fetchError || "没有从官网、订阅链接或本地登录会话读取到真实节点") : "",
   };
 }
 
@@ -1900,13 +2076,18 @@ export async function probeProxyEgressGeo(proxyPort, timeoutMs = 6000) {
   };
 }
 
-export async function prepareSelectedNodes(selectedNodes = [], forceUrl = null, forceCustomIsp = null, forceCustomNodes = null) {
+export async function prepareSelectedNodes(selectedNodes = [], forceUrl = null, forceCustomIsp = null, forceCustomNodes = null, forceBackend = null, forceChannelLimit = null, forceManualPorts = null) {
   const netSettings = { ...(runtime.settings.networkSettings || {}) };
   if (forceUrl !== null) netSettings.subscriptionUrl = String(forceUrl).trim();
   if (forceCustomIsp !== null) netSettings.customIspText = String(forceCustomIsp).trim();
   if (forceCustomNodes !== null) netSettings.customNodes = forceCustomNodes;
   netSettings.mode = "isolated";
-  netSettings.backend = "xiyouyun";
+  netSettings.backend = "embedded-mihomo";
+  netSettings.backendChoiceVersion = 1;
+  Object.assign(netSettings, planChannelPorts({
+    channelLimit: forceChannelLimit !== null ? forceChannelLimit : netSettings.channelLimit,
+    manualPorts: forceManualPorts !== null ? forceManualPorts : netSettings.manualPorts,
+  }));
 
   let nodesToApply = selectedNodes;
   if (!nodesToApply || nodesToApply.length === 0) {
@@ -1916,16 +2097,19 @@ export async function prepareSelectedNodes(selectedNodes = [], forceUrl = null, 
     netSettings.lastSyncedAt = runtime.settings.networkSettings.lastSyncedAt;
   }
   if (nodesToApply.length === 0) throw new Error("没有可激活的真实节点");
+  if (nodesToApply.length > netSettings.channelLimit) {
+    throw new Error(`当前独立通道上限为 ${netSettings.channelLimit}，请减少勾选节点或先调整通道数量`);
+  }
 
   const standardNames = nodesToApply
     .filter((node) => !node.isCustomIsp)
     .map((node) => String(node.name || "").trim());
   if (standardNames.some((name) => !name)) {
-    throw new Error("存在缺少名称的订阅节点，无法与西游云配置精确绑定");
+    throw new Error("存在缺少名称的订阅节点，无法与代理配置精确绑定");
   }
   const duplicateNames = [...new Set(standardNames.filter((name, index) => standardNames.indexOf(name) !== index))];
   if (duplicateNames.length > 0) {
-    throw new Error(`西游云节点名称重复，无法保证账号出口不串线：${duplicateNames.join("、")}`);
+    throw new Error(`订阅节点名称重复，无法保证账号出口不串线：${duplicateNames.join("、")}`);
   }
 
   let relay = selectSingaporeRelay([...nodesToApply, ...runtime.candidateNodes]);
@@ -1945,11 +2129,53 @@ export async function prepareSelectedNodes(selectedNodes = [], forceUrl = null, 
   }
 
   // 使用稳定端口分配：优先复用已存在的端口，保证勾选顺序改变时端口不飘移
-  const previousPlan = netSettings.egressPlan || runtime.egressPlan || [];
-  const pendingEgressPlan = buildPlanFromSelectedNodes(nodesToApply, 7892, {
+  const allowedPorts = new Set(netSettings.channelPorts);
+  const previousPlan = (netSettings.egressPlan || runtime.egressPlan || [])
+    .filter((item) => allowedPorts.has(Number(item.port)));
+  const pendingEgressPlan = buildPlanFromSelectedNodes(nodesToApply, netSettings.channelPorts[0], {
     relayNodeName: relay?.name || "",
     previousPlan,
+    portPool: netSettings.channelPorts,
   });
+
+  if (netSettings.backend === "embedded-mihomo") {
+    const previousSettings = JSON.parse(JSON.stringify(runtime.settings.networkSettings || {}));
+    const previousActivePlan = JSON.parse(JSON.stringify(runtime.egressPlan || []));
+    const sourceText = await readMihomoSource();
+    try {
+      const customProxies = buildCustomMihomoProxies(runtime.candidateNodes, relay?.name || "");
+      const applied = await embeddedMihomo.apply({ sourceText, egressPlan: pendingEgressPlan, customProxies });
+      netSettings.pendingEgressPlan = pendingEgressPlan;
+      netSettings.selectedNodes = nodesToApply;
+      netSettings.relayNodeName = relay?.name || "";
+      netSettings.activation = {
+        state: "awaiting_save",
+        generationId: randomKey("gen"),
+        scriptHash: applied.configHash,
+        expectedPorts: applied.expectedPorts,
+        preparedAt: new Date().toISOString(),
+        writtenAt: new Date().toISOString(),
+        verifiedAt: null,
+        backupPath: "",
+        failure: "",
+      };
+      runtime.settings.networkSettings = netSettings;
+      await saveSettings();
+      const verified = await verifyPendingActivation();
+      return { ...verified, backend: "embedded-mihomo", mihomo: await embeddedMihomo.status() };
+    } catch (error) {
+      const hadEmbeddedActive = previousSettings.backend === "embedded-mihomo" && previousActivePlan.length > 0;
+      if (hadEmbeddedActive) {
+        await embeddedMihomo.rollback(previousActivePlan.map((item) => Number(item.port))).catch(() => {});
+      } else {
+        await embeddedMihomo.stop().catch(() => {});
+      }
+      runtime.settings.networkSettings = previousSettings;
+      runtime.egressPlan = previousActivePlan;
+      await saveSettings();
+      throw error;
+    }
+  }
 
   const scriptCode = createXiyouOverrideScript(pendingEgressPlan);
   const scriptHash = crypto.createHash("sha256").update(scriptCode).digest("hex");
@@ -2017,6 +2243,7 @@ export async function stagePendingXiyouHotApply() {
   addLog("network", `新脚本已生成并备份原配置，等待西游云编辑器保存 (Hash: ${activation.scriptHash.slice(0, 8)})`);
   return {
     ok: true,
+    backend: "xiyouyun",
     state: "awaiting_save",
     scriptCode,
     expectedPorts: activation.expectedPorts || pendingPlan.map((item) => Number(item.port)),
@@ -2122,13 +2349,51 @@ export async function commitPendingXiyouScript() {
   };
 }
 
+export function channelHealthFromMeasurement(measurement) {
+  if (!measurement || typeof measurement !== "object") {
+    return { health: "untested", healthMessage: "尚未测速", internetOk: null, latencyMs: null, testedAt: null };
+  }
+  if (measurement.ok === true) {
+    return {
+      health: "healthy",
+      healthMessage: String(measurement.label || "最近测速可用"),
+      internetOk: true,
+      latencyMs: Number(measurement.valueMs) || null,
+      testedAt: measurement.testedAt || null,
+    };
+  }
+  return {
+    health: "unstable",
+    healthMessage: String(measurement.label || "最近测速未连通，可稍后重试"),
+    internetOk: false,
+    latencyMs: null,
+    testedAt: measurement.testedAt || null,
+  };
+}
+
+function cachedMeasurementForPlanItem(item, netSettings) {
+  const measurements = netSettings.nodeMeasurements || {};
+  const sourceNode = (netSettings.selectedNodes || []).find((node) => findActivatedEgress(node, [item]));
+  const keys = [
+    sourceNode?.id,
+    sourceNode?.name,
+    String(item?.id || "").replace(/^egress-/, ""),
+    item?.name,
+  ].map((value) => String(value || "")).filter(Boolean);
+  for (const key of keys) {
+    if (measurements[key]) return measurements[key];
+  }
+  return null;
+}
+
 /**
- * 阶段 3：西游云手动启动后，全面验证 XiyouCore、Hash、端口监听与真实出口国家代码
+ * 阶段 3：硬校验配置、端口绑定和 Listener 状态。
  */
 export async function verifyPendingActivation() {
   const netSettings = runtime.settings.networkSettings || {};
   const activation = netSettings.activation || {};
   const pendingPlan = netSettings.pendingEgressPlan || [];
+  const isEmbedded = netSettings.backend === "embedded-mihomo";
 
   if (!pendingPlan.length || !activation.scriptHash) {
     throw new Error("没有待验证的计划，请先生成计划");
@@ -2137,24 +2402,30 @@ export async function verifyPendingActivation() {
     throw new Error(`当前计划状态为 ${activation.state || "inactive"}，请先应用新脚本再验证`);
   }
 
-  // 1. 检查西游云核心进程
-  const coreRunning = await isXiyouCoreRunning();
-  if (!coreRunning) {
-    throw new Error("西游云核心进程 (XiyouCore) 尚未运行，请确认您已打开西游云");
-  }
+  if (isEmbedded) {
+    const status = await embeddedMihomo.status();
+    if (!status.running) throw new Error("内置 Mihomo 尚未运行");
+    await embeddedMihomo.verifyBindings(pendingPlan);
+  } else {
+    // 1. 检查西游云核心进程
+    const coreRunning = await isXiyouCoreRunning();
+    if (!coreRunning) {
+      throw new Error("西游云核心进程 (XiyouCore) 尚未运行，请确认您已打开西游云");
+    }
 
-  // 2. 校验文件当前生效的脚本 Hash
-  const prefsPath = getXiyouPreferencesPath();
-  if (!fsSync.existsSync(prefsPath)) {
-    throw new Error(`配置验证失败：未找到西游云配置文件 ${prefsPath}`);
-  }
-  const rawText = await fs.readFile(prefsPath, "utf8");
-  const inspect = inspectXiyouPreferences(rawText);
-  if (!inspect.isActive || inspect.scriptHash !== activation.scriptHash) {
-    activation.state = "failed";
-    activation.failure = "西游云当前配置被其他脚本覆盖或 ID 不符";
-    await saveSettings();
-    throw new Error(`配置验证失败：${activation.failure}`);
+    // 2. 校验文件当前生效的脚本 Hash
+    const prefsPath = getXiyouPreferencesPath();
+    if (!fsSync.existsSync(prefsPath)) {
+      throw new Error(`配置验证失败：未找到西游云配置文件 ${prefsPath}`);
+    }
+    const rawText = await fs.readFile(prefsPath, "utf8");
+    const inspect = inspectXiyouPreferences(rawText);
+    if (!inspect.isActive || inspect.scriptHash !== activation.scriptHash) {
+      activation.state = "failed";
+      activation.failure = "西游云当前配置被其他脚本覆盖或 ID 不符";
+      await saveSettings();
+      throw new Error(`配置验证失败：${activation.failure}`);
+    }
   }
 
   // 3. 校验所有预计端口是否已开始监听
@@ -2174,7 +2445,7 @@ export async function verifyPendingActivation() {
     activation.state = "failed";
     activation.failure = `端口 ${deadPorts.map((p) => p.port).join(", ")} 未正常监听`;
     await saveSettings();
-    throw new Error(`端口验证失败：${activation.failure}。请检查西游云是否已正确加载脚本。`);
+    throw new Error(`端口验证失败：${activation.failure}。请检查${isEmbedded ? "内置 Mihomo" : "西游云脚本"}是否已正确加载。`);
   }
 
   // 4. 端到端出口国家/地区真实核对 (台湾->TW, 新加坡->SG, 美国->US, 日本->JP)
@@ -2190,6 +2461,31 @@ export async function verifyPendingActivation() {
   const geoResults = {};
   const verifiedPlan = [];
   for (const item of pendingPlan) {
+    if (isEmbedded) {
+      const health = channelHealthFromMeasurement(cachedMeasurementForPlanItem(item, netSettings));
+      geoResults[item.port] = {
+        ok: false,
+        skipped: true,
+        health: health.health,
+        message: health.healthMessage,
+      };
+      verifiedPlan.push({
+        ...item,
+        state: "active",
+        verified: true,
+        proxyCoreOk: true,
+        listenerOk: true,
+        internetOk: health.internetOk,
+        geoOk: null,
+        health: health.health,
+        healthMessage: health.healthMessage,
+        healthTestedAt: health.testedAt,
+        latencyMs: health.latencyMs,
+        realGeo: null,
+      });
+      continue;
+    }
+
     const geo = await probeProxyEgressGeo(item.port);
     geoResults[item.port] = geo;
 
@@ -2228,7 +2524,7 @@ export async function verifyPendingActivation() {
     });
   }
 
-  // 5. 全部严格通过，转正计划！
+  // 5. 配置硬校验通过后转正；网络健康状态可单独复测，不触发整组回滚。
   runtime.egressPlan = verifiedPlan;
   netSettings.egressPlan = verifiedPlan;
   netSettings.pendingEgressPlan = [];
@@ -2238,17 +2534,24 @@ export async function verifyPendingActivation() {
   activation.failure = "";
   netSettings.activation = activation;
   runtime.settings.networkSettings = netSettings;
+  await reconcileAccountProxyBindings(verifiedPlan);
   await saveSettings();
+  if (!isEmbedded) await embeddedMihomo.stop().catch(() => {});
 
-  addLog("network", `✓ 成功验证 ${pendingPlan.length} 个端口全链路真实出口，多通道已完全解锁`);
+  addLog("network", isEmbedded
+    ? `✓ 内置 Mihomo 已验证 ${pendingPlan.length} 个端口的配置、回环监听与节点绑定；公网状态可单独复测`
+    : `✓ 西游云已验证 ${pendingPlan.length} 个端口全链路真实出口`);
 
   return {
     ok: true,
+    backend: netSettings.backend || "xiyouyun",
     state: "active",
     egressPlan: publicEgressPlan(runtime.egressPlan),
     activation,
     geoResults,
-    message: "✓ 所有独立端口与真实出口国家已 100% 校验通过，OAuth 与多账号通道已解锁！",
+    message: isEmbedded
+      ? "✓ 独立通道已生效：配置、端口与节点绑定均已验证；公网状态可随时点击测速复查。"
+      : "✓ 所有独立端口与真实出口国家已 100% 校验通过，OAuth 与多账号通道已解锁！",
   };
 }
 
@@ -2294,6 +2597,7 @@ export async function rollbackPendingXiyouScript() {
 
   return {
     ok: true,
+    backend: netSettings.backend || "xiyouyun",
     state: "inactive",
     preferencesPath: prefsPath,
     message: "已恢复写入前的西游云配置。现在可以重新启动西游云，或重新生成独立端口计划。",
@@ -2315,7 +2619,7 @@ export async function requireVerifiedEgress(proxyPort = 0, { requireListening = 
 
   const port = Number(proxyPort);
   if (!port || port <= 0) {
-    throw new Error("[多通道安全隔离门禁] 当前处于多通道隔离模式，必须指定合法的专属独立出口端口 (7892+)，严禁直连或使用默认代理！");
+    throw new Error("[多通道安全隔离门禁] 当前处于多通道隔离模式，必须指定合法的专属独立出口端口，严禁直连或使用默认代理！");
   }
 
   const activation = netSettings.activation || {};
@@ -2330,22 +2634,24 @@ export async function requireVerifiedEgress(proxyPort = 0, { requireListening = 
     throw new Error(`[多通道安全隔离门禁] 端口 ${port} 未在已激活的独立通道计划中登记，严禁使用非授权出口！`);
   }
 
-  if (matched.verified === false || matched.internetOk === false) {
+  const isEmbedded = netSettings.backend === "embedded-mihomo";
+  if (matched.verified === false || (!isEmbedded && matched.internetOk === false)) {
     throw new Error(`[多通道安全隔离门禁] 端口 ${port} (${matched.proxyName || matched.proxy}) 未通过全链路真实出口验证，禁止发起认证或流量！`);
   }
 
   if (requireListening) {
     const isListening = await canConnect(port, 400);
     if (!isListening) {
-      throw new Error(`[多通道安全隔离门禁] 端口 ${port} 当前没有西游云 Listener 监听，请重新加载西游云覆写脚本！`);
+      const backendLabel = netSettings.backend === "embedded-mihomo" ? "内置 Mihomo" : "西游云脚本";
+      throw new Error(`[多通道安全隔离门禁] 端口 ${port} 当前没有监听，请重新应用${backendLabel}配置！`);
     }
   }
 
   return { ok: true, egress: matched, proxyPort: port };
 }
 
-export async function applySelectedNodes(selectedNodes = [], forceUrl = null, forceCustomIsp = null, forceCustomNodes = null) {
-  return prepareSelectedNodes(selectedNodes, forceUrl, forceCustomIsp, forceCustomNodes);
+export async function applySelectedNodes(selectedNodes = [], forceUrl = null, forceCustomIsp = null, forceCustomNodes = null, forceBackend = null, forceChannelLimit = null, forceManualPorts = null) {
+  return prepareSelectedNodes(selectedNodes, forceUrl, forceCustomIsp, forceCustomNodes, forceBackend, forceChannelLimit, forceManualPorts);
 }
 
 export async function injectXiyouyunRelayScript(egressPlan = []) {
@@ -2496,9 +2802,11 @@ async function oauthStatus(state) {
           || [...accounts].sort((a, b) => Date.parse(b.lastRefresh || 0) - Date.parse(a.lastRefresh || 0))[0];
         if (target) {
           if (!runtime.settings.accountProxies) runtime.settings.accountProxies = {};
+          const matchedEgress = (runtime.egressPlan || []).find((item) => Number(item.port) === Number(pending.proxyPort));
           runtime.settings.accountProxies[target.email || target.id] = {
-            name: pending.proxyName,
-            port: pending.proxyPort,
+            egressId: matchedEgress?.egressId || matchedEgress?.fingerprint || "",
+            name: matchedEgress?.name || pending.proxyName,
+            port: Number(pending.proxyPort),
             boundAt: new Date().toISOString(),
           };
           await saveSettings();
@@ -2798,10 +3106,13 @@ async function switchCodexModel(modelRequested) {
   return { status: "ok", model: targetModel };
 }
 
-async function restoreCodexConfig() {
+async function restoreCodexConfig({ skipIfInactive = false } = {}) {
   const liveHome = path.resolve(liveCodexHomePath());
   const backupDir = path.resolve(runtime.settings.codexActiveBackup || "");
   const backupRoot = path.resolve(ACTIVE_BACKUP_ROOT);
+  if (skipIfInactive && !runtime.settings.codexActiveBackup) {
+    return { restored: false, skipped: true, liveHome, backupDir };
+  }
   if (runtime.settings.codexActiveBackup && backupDir.startsWith(`${backupRoot}${path.sep}`)) {
     try {
       let manifest = await readJson(path.join(backupDir, "manifest.json"), null);
@@ -3043,6 +3354,18 @@ async function checkAppVersion() {
   };
 }
 
+export function summarizeChannelStatus(plan = [], alivePorts = [], capacity = DEFAULT_CHANNEL_LIMIT) {
+  const ports = [...new Set((plan || []).map((item) => Number(item?.port)).filter(Boolean))];
+  const alive = new Set((alivePorts || []).map(Number));
+  const listening = ports.filter((port) => alive.has(port)).length;
+  return {
+    capacity: Number(capacity) || DEFAULT_CHANNEL_LIMIT,
+    configured: ports.length,
+    listening,
+    failed: Math.max(0, ports.length - listening),
+  };
+}
+
 async function dashboard() {
   const proxy = await proxyState();
   const history = await getHistory();
@@ -3063,6 +3386,13 @@ async function dashboard() {
   if (proxy.running) {
     [accounts, models] = await Promise.all([getAccounts(), getModels()]);
   }
+  const networkSettings = runtime.settings.networkSettings || {};
+  const activationState = String(networkSettings.activation?.state || "inactive");
+  const channelPlan = ["active", "partial"].includes(activationState) ? (runtime.egressPlan || []) : [];
+  const listenerStates = await Promise.all(channelPlan.map(async (item) => ({
+    port: Number(item.port),
+    alive: await canConnect(Number(item.port), 180),
+  })));
   return {
     app: { name: "Antigravity Codex Bridge", version: APP_VERSION },
     proxy,
@@ -3083,6 +3413,11 @@ async function dashboard() {
     },
     lastQuotaSweep: runtime.lastQuotaSweep || null,
     telemetry: globalTelemetryCollector.snapshot(),
+    network: {
+      ...summarizeChannelStatus(channelPlan, listenerStates.filter((item) => item.alive).map((item) => item.port), networkSettings.channelLimit),
+      backend: networkSettings.backend || "xiyouyun",
+      activationState,
+    },
     xiyou: await getXiyouRuntimeStatus(),
     logs: runtime.logs.slice(-40),
     errors: runtime.errors,
@@ -3244,24 +3579,25 @@ async function handleApi(request, response, url) {
   else if (key === "GET /api/proxy/compatibility") result = await inspectProxyCompatibility(true);
   else if (key === "GET /api/proxies/nodes") result = await getAvailableProxyNodes();
   else if (key === "GET /api/network/settings") {
-    const netSettings = runtime.settings.networkSettings || {
-      mode: "isolated",
-      subscriptionUrl: "",
-      customIspText: "",
-      customNodes: [],
-      lastSyncedAt: null,
-    };
+    const netSettings = runtime.settings.networkSettings || defaultSettings().networkSettings;
     result = { ok: true, networkSettings: publicNetworkSettings(netSettings), egressPlan: publicEgressPlan(runtime.egressPlan || []) };
   } else if (key === "POST /api/network/settings") {
     const body = await readBody(request);
     const netSettings = runtime.settings.networkSettings || {};
     if (body.mode) netSettings.mode = body.mode === "default" ? "default" : "isolated";
+    netSettings.backend = "embedded-mihomo";
+    netSettings.backendChoiceVersion = 1;
+    Object.assign(netSettings, planChannelPorts({
+      channelLimit: body.channelLimit !== undefined ? body.channelLimit : netSettings.channelLimit,
+      manualPorts: body.manualPorts !== undefined ? body.manualPorts : netSettings.manualPorts,
+    }));
     if (body.subscriptionUrl !== undefined) netSettings.subscriptionUrl = String(body.subscriptionUrl).trim();
     if (body.customIspText !== undefined) netSettings.customIspText = String(body.customIspText).trim();
     if (Array.isArray(body.customNodes)) netSettings.customNodes = body.customNodes;
     runtime.settings.networkSettings = netSettings;
 
     if (netSettings.mode === "default") {
+      if (netSettings.backend === "embedded-mihomo") await embeddedMihomo.stop().catch(() => {});
       try {
         const files = await fs.readdir(AUTH_DIR);
         for (const file of files) {
@@ -3275,6 +3611,11 @@ async function handleApi(request, response, url) {
           }
         }
       } catch {}
+      runtime.egressPlan = [];
+      netSettings.egressPlan = [];
+      netSettings.pendingEgressPlan = [];
+      netSettings.activation = { ...defaultSettings().networkSettings.activation };
+      runtime.settings.accountProxies = {};
       await saveSettings();
       result = { ok: true, networkSettings: publicNetworkSettings(netSettings), egressPlan: publicEgressPlan(runtime.egressPlan || []) };
     } else {
@@ -3289,6 +3630,10 @@ async function handleApi(request, response, url) {
       const res = await loginAndFetchAccountSubscription({ apiBaseUrl, email, password });
 
       if (!runtime.settings.networkSettings) runtime.settings.networkSettings = {};
+      Object.assign(runtime.settings.networkSettings, planChannelPorts({
+        channelLimit: body.channelLimit !== undefined ? body.channelLimit : runtime.settings.networkSettings.channelLimit,
+        manualPorts: body.manualPorts !== undefined ? body.manualPorts : runtime.settings.networkSettings.manualPorts,
+      }));
       runtime.settings.networkSettings.importMode = "account";
       runtime.settings.networkSettings.accountSettings = {
         apiBaseUrl: res.apiBaseUrl,
@@ -3302,7 +3647,8 @@ async function handleApi(request, response, url) {
       const scoredNodes = pickRecommendedNodes([
         ...parseCustomNodesList(body.customNodes || []),
         ...res.parsedNodes,
-      ], 5);
+      ], runtime.settings.networkSettings.channelLimit || DEFAULT_CHANNEL_LIMIT);
+      await rememberMihomoSource(res.sourceText, res.parsedNodes);
       runtime.candidateNodes = scoredNodes;
       runtime.settings.networkSettings.candidateNodes = scoredNodes;
       runtime.settings.networkSettings.lastSyncedAt = new Date().toISOString();
@@ -3324,6 +3670,13 @@ async function handleApi(request, response, url) {
     }
   } else if (key === "POST /api/network/fetch-nodes") {
     const body = await readBody(request).catch(() => ({}));
+    const netSettings = runtime.settings.networkSettings || defaultSettings().networkSettings;
+    Object.assign(netSettings, planChannelPorts({
+      channelLimit: body.channelLimit !== undefined ? body.channelLimit : netSettings.channelLimit,
+      manualPorts: body.manualPorts !== undefined ? body.manualPorts : netSettings.manualPorts,
+    }));
+    runtime.settings.networkSettings = netSettings;
+    await saveSettings();
     result = await fetchSubscriptionCandidateNodes(
       body.subscriptionUrl !== undefined ? body.subscriptionUrl : null,
       body.customIspText !== undefined ? body.customIspText : null,
@@ -3332,7 +3685,15 @@ async function handleApi(request, response, url) {
     );
   } else if (key === "POST /api/network/prepare-plan" || key === "POST /api/network/apply-nodes") {
     const body = await readBody(request).catch(() => ({}));
-    result = await prepareSelectedNodes(body.selectedNodes || [], body.subscriptionUrl || null, body.customIspText || null, body.customNodes || null);
+    result = await prepareSelectedNodes(
+      body.selectedNodes || [],
+      body.subscriptionUrl || null,
+      body.customIspText || null,
+      body.customNodes || null,
+      body.backend || null,
+      body.channelLimit !== undefined ? body.channelLimit : null,
+      body.manualPorts !== undefined ? body.manualPorts : null,
+    );
   } else if (key === "GET /api/network/status") {
     const netSettings = runtime.settings?.networkSettings || {};
     const plan = runtime.egressPlan || netSettings.egressPlan || [];
@@ -3342,6 +3703,7 @@ async function handleApi(request, response, url) {
       ok: true,
       activation: netSettings.activation || { state: "inactive" },
       xiyou: await getXiyouRuntimeStatus(),
+      mihomo: await embeddedMihomo.status(),
       egressPlan: publicEgressPlan(plan),
       summary: {
         requested: plan.length,
@@ -3358,6 +3720,7 @@ async function handleApi(request, response, url) {
       activation: netSettings.activation || { state: "inactive" },
       egressPlan: publicEgressPlan(plan),
       xiyou: await getXiyouRuntimeStatus(),
+      mihomo: await embeddedMihomo.status(),
       logs: runtime.logs.filter((l) => l.scope === "network").slice(-100),
     };
   } else if (key === "POST /api/network/commit-pending") {
@@ -3373,7 +3736,7 @@ async function handleApi(request, response, url) {
   } else if (key === "POST /api/network/ping") {
     const body = await readBody(request).catch(() => ({}));
     const scope = body.scope === "candidates" ? "candidates" : (body.scope === "egress" ? "egress" : "auto");
-    result = await pingNodesList(body.nodes || [], { scope, persist: scope === "candidates" });
+    result = await pingNodesList(body.nodes || [], { scope, persist: scope === "candidates", backend: body.backend || "" });
   } else if (key === "POST /api/network/sync") {
     const body = await readBody(request).catch(() => ({}));
     result = await syncSubscriptionNodes(body.subscriptionUrl || null, body.customIspText || null);
@@ -3477,7 +3840,8 @@ async function handleApi(request, response, url) {
   } else if (key === "POST /api/codex/reapply") {
     result = await reapplyPreparedCodex();
   } else if (key === "POST /api/codex/restore") {
-    result = await restoreCodexConfig();
+    const body = await readBody(request);
+    result = await restoreCodexConfig({ skipIfInactive: body.skipIfInactive === true });
   } else if (key === "POST /api/benchmark") {
     const body = await readBody(request);
     result = await benchmarkModel(body.model || "");
@@ -3707,7 +4071,7 @@ async function requestHandler(request, response) {
       return;
     }
     if (!error.status || error.status >= 500) addError("api", error);
-    sendJson(response, error.status || 500, { error: error.message || "未知错误" });
+    sendJson(response, error.status || 500, { error: redact(error.message || "未知错误") });
   }
 }
 
@@ -3819,9 +4183,19 @@ export async function startServer() {
   });
   setTimeout(async () => {
     try {
+      const netSettings = runtime.settings.networkSettings || {};
+      if (netSettings.mode === "isolated" && netSettings.backend === "embedded-mihomo" && netSettings.activation?.state === "active") {
+        const ports = (netSettings.egressPlan || []).map((item) => Number(item.port)).filter(Boolean);
+        const resumed = await embeddedMihomo.resume(ports);
+        if (!resumed.ok) throw new Error("已保存的内置 Mihomo 缺少内核或有效配置，请重新应用独立通道");
+        addLog("network", `内置 Mihomo 已恢复 ${ports.length} 个独立通道`);
+      } else if (await embeddedMihomo.controllerReady()) {
+        await embeddedMihomo.stop();
+        addLog("network", "已回收未完成激活遗留的内置 Mihomo 进程", "warn");
+      }
       await resumeActiveTakeover();
       const binary = detectProxyBinary();
-      if (binary && !await proxyHealth()) {
+      if (process.env.BRIDGE_NO_CORE_AUTOSTART !== "1" && binary && !await proxyHealth()) {
         await startProxy();
       }
     } catch (error) {
@@ -3851,6 +4225,11 @@ export async function startServer() {
         addError("core", error);
       }
     }
+    try {
+      await embeddedMihomo.stop();
+    } catch (error) {
+      addError("network", error);
+    }
     server.close(() => {
       if (isMain) process.exit(0);
     });
@@ -3863,7 +4242,7 @@ export async function startServer() {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   startServer().catch((error) => {
-    console.error(error);
+    console.error(redact(error?.stack || error));
     process.exitCode = 1;
   });
 }

@@ -5,6 +5,7 @@
   "commit": "78f0c407",
   "assets": {
     "amd64": {
+      "archiveSha256": "d894b2b955044c401915a87899fae701f775f467bc42b94fdfd43338b1cbba21",
       "binarySha256": "433ddc18d6fe163fa863579a5400eebf6178d685af6ab9524059b12d396f9e9c"
     }
   }

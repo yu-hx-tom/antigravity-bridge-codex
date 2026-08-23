@@ -7,15 +7,20 @@
  * 3. dist/启动.bat
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import path from "node:path";
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { validateMihomoReleaseLock } from "../mihomo-core.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const isStaging = process.argv.includes("--staging");
-const DIST = path.join(ROOT, isStaging ? "dist-staging" : "dist");
+const outputArg = process.argv.find((arg) => arg.startsWith("--output="));
+const outputName = outputArg ? outputArg.slice("--output=".length).trim() : (isStaging ? "dist-staging" : "dist");
+if (!/^dist(?:-[a-z0-9_-]+)?$/i.test(outputName)) throw new Error("--output 只能指定项目内的 dist 或 dist-* 目录");
+const DIST = path.join(ROOT, outputName);
 const APP_DIR = path.join(DIST, "AntigravityCodexBridge");
 
 console.log(`=== Building Antigravity Codex Bridge Standalone Package (${isStaging ? "STAGING MODE" : "RELEASE MODE"}) ===`);
@@ -47,8 +52,11 @@ const appFiles = [
   "subscription.mjs",
   "telemetry.mjs",
   "xiyou-runtime.mjs",
+  "mihomo-core.mjs",
+  "security.mjs",
   "package.json",
   "cliproxy.lock.json",
+  "mihomo.lock.json",
   "launch-codex-api-service.ps1",
 ];
 
@@ -64,6 +72,59 @@ const nodeModulesSrc = path.join(ROOT, "node_modules");
 const nodeModulesDest = path.join(APP_DIR, "node_modules");
 if (fsSync.existsSync(nodeModulesSrc)) {
   await fs.cp(nodeModulesSrc, nodeModulesDest, { recursive: true });
+}
+
+const bundledMihomo = path.join(ROOT, "bin", "mihomo.exe");
+if (fsSync.existsSync(bundledMihomo)) {
+  const lockFile = JSON.parse(await fs.readFile(path.join(ROOT, "mihomo.lock.json"), "utf8"));
+  const { current: mihomoLock } = validateMihomoReleaseLock(lockFile);
+  const provenancePath = path.join(ROOT, "bin", "mihomo.source.json");
+  if (!fsSync.existsSync(provenancePath)) throw new Error("bin/mihomo.source.json is missing; run npm run install:mihomo first");
+  const provenance = JSON.parse(await fs.readFile(provenancePath, "utf8"));
+  const binary = await fs.readFile(bundledMihomo);
+  const actualBinarySha256 = crypto.createHash("sha256").update(binary).digest("hex");
+  if (provenance.version !== mihomoLock.version
+      || provenance.archiveSha256 !== mihomoLock.archiveSha256
+      || provenance.binarySha256 !== mihomoLock.binarySha256
+      || actualBinarySha256 !== mihomoLock.binarySha256) {
+    throw new Error("Bundled Mihomo provenance does not match mihomo.lock.json");
+  }
+  await fs.mkdir(path.join(APP_DIR, "bin"), { recursive: true });
+  await fs.copyFile(bundledMihomo, path.join(APP_DIR, "bin", "mihomo.exe"));
+  await fs.copyFile(provenancePath, path.join(APP_DIR, "bin", "mihomo.source.json"));
+  const mihomoLicense = path.join(ROOT, "THIRD_PARTY_NOTICES.md");
+  if (fsSync.existsSync(mihomoLicense)) await fs.copyFile(mihomoLicense, path.join(APP_DIR, "THIRD_PARTY_NOTICES.md"));
+} else {
+  if (!isStaging) throw new Error("bin/mihomo.exe is missing; run npm run install:mihomo before a release build");
+  console.warn("Warning: bin/mihomo.exe is missing; this staging build keeps Xiyou compatibility mode only.");
+}
+
+const bundledCliProxy = path.join(ROOT, "bin", "cli-proxy-api.exe");
+if (fsSync.existsSync(bundledCliProxy)) {
+  const lock = JSON.parse(await fs.readFile(path.join(ROOT, "cliproxy.lock.json"), "utf8"));
+  const architecture = process.arch === "arm64" ? "arm64" : "amd64";
+  const expectedSha256 = lock.assets?.[architecture]?.binarySha256?.toLowerCase();
+  const provenancePath = path.join(ROOT, "bin", "cli-proxy.source.json");
+  if (!expectedSha256 || !fsSync.existsSync(provenancePath)) throw new Error("CLIProxyAPI 版本锁或来源记录缺失，请运行 npm run install:cliproxy");
+  const provenance = JSON.parse(await fs.readFile(provenancePath, "utf8"));
+  const actualSha256 = crypto.createHash("sha256").update(await fs.readFile(bundledCliProxy)).digest("hex");
+  if (actualSha256 !== expectedSha256
+      || provenance.binarySha256 !== expectedSha256
+      || provenance.archiveSha256 !== lock.assets?.[architecture]?.archiveSha256
+      || provenance.version !== lock.version) {
+    throw new Error("Bundled CLIProxyAPI provenance does not match cliproxy.lock.json");
+  }
+  await fs.mkdir(path.join(APP_DIR, "bin"), { recursive: true });
+  await fs.copyFile(bundledCliProxy, path.join(APP_DIR, "bin", "cli-proxy-api.exe"));
+  await fs.copyFile(provenancePath, path.join(APP_DIR, "bin", "cli-proxy.source.json"));
+  const cliProxyLicense = path.join(ROOT, "licenses", "CLIProxyAPI-LICENSE.txt");
+  if (fsSync.existsSync(cliProxyLicense)) {
+    await fs.mkdir(path.join(APP_DIR, "licenses"), { recursive: true });
+    await fs.copyFile(cliProxyLicense, path.join(APP_DIR, "licenses", "CLIProxyAPI-LICENSE.txt"));
+  }
+} else {
+  if (!isStaging) throw new Error("bin/cli-proxy-api.exe is missing; run npm run install:cliproxy before a release build");
+  console.warn("Warning: bin/cli-proxy-api.exe is missing; CLIProxyAPI cannot start in this staging build.");
 }
 
 // Bundle the build runtime so the target computer does not need Node.js installed.
@@ -137,7 +198,7 @@ const readmeTxt = `Antigravity Codex Bridge 便携运行包
 ========================================
 
 使用说明：
-0. 请先安装、登录并确认西游云能够正常联网；本工具不携带代理内核。
+0. 西游云可以继续作为日常代理；内置 Mihomo 仅为 Bridge 提供独立端口，不修改系统网络。
 1. 双击运行 "AntigravityCodexBridge.exe"（或 "启动.bat"）。
 2. 工具将在系统右下角任务栏托盘静默运行，并自动启动本地服务（127.0.0.1:8787）。
 3. 右键点击托盘图标：
@@ -147,8 +208,8 @@ const readmeTxt = `Antigravity Codex Bridge 便携运行包
    - 🛡️ 恢复官方配置：一键恢复官方 OpenAI 默认配置
    - 🚪 退出程序
 4. 关闭 Codex 窗口时，系统会自动将配置还原为官方，无需手动操作。
-5. 多端口配置按界面三步操作：生成计划 → 退出西游云后写入 → 重开西游云后验证。
-   写入前会自动备份；验证失败时请退出西游云并点击“恢复写入前备份”。
+5. 多端口配置可选择“内置 Mihomo”，勾选最多 5 个节点后点击“一键应用独立通道”。
+   内置端口固定为 17892～17896，不会占用西游云的 7892～7896。
 
 全部数据仅在本地 127.0.0.1 回环运行。
 `;

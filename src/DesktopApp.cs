@@ -61,10 +61,14 @@ namespace AntigravityDesktopClient
         public ModelPickerControl()
         {
             ApplyThemeStyles();
+            System.Windows.Documents.TextElement.SetFontFamily(this, new System.Windows.Media.FontFamily("Microsoft YaHei UI"));
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
             TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
+            TextOptions.SetTextHintingMode(this, TextHintingMode.Fixed);
+            RenderOptions.SetClearTypeHint(this, ClearTypeHint.Enabled);
+            System.Windows.Documents.TextElement.SetFontSize(this, 12);
 
             Grid grid = new Grid();
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -99,7 +103,7 @@ namespace AntigravityDesktopClient
                 PlacementTarget = this,
                 Placement = PlacementMode.Bottom,
                 StaysOpen = false,
-                AllowsTransparency = true
+                AllowsTransparency = false
             };
 
             popupBorder = new Border
@@ -107,11 +111,10 @@ namespace AntigravityDesktopClient
                 Background = new SolidColorBrush(ColBg),
                 BorderBrush = new SolidColorBrush(ColBorder),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(10),
+                CornerRadius = new CornerRadius(0),
                 Padding = new Thickness(6),
                 Width = 270,
-                Margin = new Thickness(0, 4, 0, 0),
-                Effect = new DropShadowEffect { Color = System.Windows.Media.Color.FromRgb(15, 23, 42), BlurRadius = 20, Opacity = 0.2, ShadowDepth = 4 }
+                Margin = new Thickness(0)
             };
 
             popupList = new StackPanel();
@@ -249,23 +252,18 @@ namespace AntigravityDesktopClient
         private System.Windows.Shapes.Ellipse quotaTrack;
         private System.Windows.Shapes.Path pathQuotaArc;
         private TextBlock txtQuotaPercent;
-        private TextBlock txtTps;
-        private TextBlock txtTtft;
-        private TextBlock dividerBlock;
-        private System.Windows.Shapes.Path iconBolt;
-        private System.Windows.Shapes.Path iconTimer;
-        private bool isDockedLeft = false;
-        private bool isDockedRight = false;
         private bool isDragging = false;
+        private bool dragMoved = false;
+        private System.Windows.Point dragStartPoint;
+        private bool isRefreshing = false;
         private bool isDarkTheme = false;
-        private double lastTps = 0;
-        private int lastTtft = 0;
         private int lastQuota5h = -1;
         private System.Windows.Controls.MenuItem miModelsSubmenu;
 
         public Action OpenMainWindowAction;
         public Action OpenSettingsAction;
         public Action CloseHudAction;
+        public Action RefreshQuotaAction;
         public Action<string> SelectModelAction;
         public Action<double, double> PositionChangedAction;
 
@@ -276,31 +274,34 @@ namespace AntigravityDesktopClient
             Background = System.Windows.Media.Brushes.Transparent;
             Topmost = true;
             ShowInTaskbar = false;
-            Width = 210;
-            Height = 40;
+            ResizeMode = ResizeMode.NoResize;
+            Width = 54;
+            Height = 44;
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
             TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
-            FontFamily = new System.Windows.Media.FontFamily("Microsoft YaHei UI, Segoe UI, sans-serif");
+            FontFamily = new System.Windows.Media.FontFamily("Microsoft YaHei UI");
+            TextOptions.SetTextHintingMode(this, TextHintingMode.Fixed);
+            RenderOptions.SetClearTypeHint(this, ClearTypeHint.Enabled);
 
             pillBorder = new Border
             {
                 BorderThickness = new Thickness(1.2),
-                CornerRadius = new CornerRadius(20),
-                Padding = new Thickness(4, 0, 10, 0),
-                Cursor = Cursors.SizeAll
+                CornerRadius = new CornerRadius(22),
+                Padding = new Thickness(4, 0, 4, 0),
+                Cursor = Cursors.Hand,
+                ToolTip = "左键刷新当前账号的 5 小时额度；按住拖动可移动悬浮窗"
             };
 
             Grid mainGrid = new Grid();
-            mainGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(38) });
-            mainGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            mainGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
 
             // 1. Single 5-Hour Quota Circular Ring (Left)
             circleCanvas = new Canvas
             {
-                Width = 34,
-                Height = 34,
+                Width = 42,
+                Height = 42,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 ToolTip = "当前生效账号的 5 小时短期可用额度百分比"
@@ -308,8 +309,8 @@ namespace AntigravityDesktopClient
 
             quotaTrack = new System.Windows.Shapes.Ellipse
             {
-                Width = 28,
-                Height = 28,
+                Width = 36,
+                Height = 36,
                 StrokeThickness = 2.2
             };
             Canvas.SetLeft(quotaTrack, 3);
@@ -328,90 +329,18 @@ namespace AntigravityDesktopClient
             txtQuotaPercent = new TextBlock
             {
                 Text = "--%",
-                FontSize = 8.8,
+                FontSize = 10.5,
                 FontWeight = FontWeights.Bold,
-                Width = 34,
+                Width = 42,
                 TextAlignment = TextAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
             };
             Canvas.SetLeft(txtQuotaPercent, 0);
-            Canvas.SetTop(txtQuotaPercent, 10.5);
+            Canvas.SetTop(txtQuotaPercent, 13.5);
             circleCanvas.Children.Add(txtQuotaPercent);
 
             Grid.SetColumn(circleCanvas, 0);
             mainGrid.Children.Add(circleCanvas);
-
-            // 2. Telemetry Section (Right)
-            Grid metricsGrid = new Grid { VerticalAlignment = VerticalAlignment.Center };
-            metricsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            metricsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            metricsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-            // TPS Column
-            StackPanel spTps = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
-
-            iconBolt = new System.Windows.Shapes.Path
-            {
-                Data = Geometry.Parse("M 4.5 0 L 0.5 6.5 L 4 6.5 L 3 11.5 L 8.5 4.5 L 5 4.5 Z"),
-                Fill = new SolidColorBrush(System.Windows.Media.Color.FromRgb(251, 191, 36)),
-                Width = 8,
-                Height = 11,
-                Stretch = Stretch.Uniform,
-                Margin = new Thickness(0, 0, 4, 0),
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            spTps.Children.Add(iconBolt);
-
-            txtTps = new TextBlock
-            {
-                Text = "-- t/s",
-                FontSize = 11,
-                FontWeight = FontWeights.Bold,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            spTps.Children.Add(txtTps);
-            Grid.SetColumn(spTps, 0);
-            metricsGrid.Children.Add(spTps);
-
-            // Divider
-            dividerBlock = new TextBlock
-            {
-                Text = "|",
-                FontSize = 9.5,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(3, 0, 3, 0)
-            };
-            Grid.SetColumn(dividerBlock, 1);
-            metricsGrid.Children.Add(dividerBlock);
-
-            // TTFT Column
-            StackPanel spTtft = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
-
-            iconTimer = new System.Windows.Shapes.Path
-            {
-                Data = Geometry.Parse("M 4 0 L 7 0 L 7 1.2 L 4 1.2 Z M 5.5 1.8 C 2.5 1.8 0 4.3 0 7.3 C 0 10.3 2.5 12.8 5.5 12.8 C 8.5 12.8 11 10.3 11 7.3 C 11 4.3 8.5 1.8 5.5 1.8 Z M 5.5 3 C 7.9 3 9.8 4.9 9.8 7.3 C 9.8 9.7 7.9 11.6 5.5 11.6 C 3.1 11.6 1.2 9.7 1.2 7.3 C 1.2 4.9 3.1 3 5.5 3 Z M 4.8 4.2 L 4.8 7.5 L 7.5 8.8 L 8 7.7 L 6 6.7 L 6 4.2 Z"),
-                Fill = new SolidColorBrush(System.Windows.Media.Color.FromRgb(52, 211, 153)),
-                Width = 9,
-                Height = 11,
-                Stretch = Stretch.Uniform,
-                Margin = new Thickness(0, 0, 4, 0),
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            spTtft.Children.Add(iconTimer);
-
-            txtTtft = new TextBlock
-            {
-                Text = "-- ms",
-                FontSize = 11,
-                FontWeight = FontWeights.Bold,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            spTtft.Children.Add(txtTtft);
-            Grid.SetColumn(spTtft, 2);
-            metricsGrid.Children.Add(spTtft);
-
-            Grid.SetColumn(metricsGrid, 1);
-            mainGrid.Children.Add(metricsGrid);
 
             pillBorder.Child = mainGrid;
             Content = pillBorder;
@@ -421,71 +350,47 @@ namespace AntigravityDesktopClient
             // Events
             MouseLeftButtonDown += (s, e) =>
             {
-                if (e.ButtonState == MouseButtonState.Pressed)
+                if (e.ButtonState == MouseButtonState.Pressed && e.ClickCount == 1)
                 {
                     isDragging = true;
+                    dragMoved = false;
+                    dragStartPoint = e.GetPosition(this);
                     BeginAnimation(Window.LeftProperty, null);
                     BeginAnimation(Window.OpacityProperty, null);
                     Opacity = 1.0;
-
-                    try
-                    {
-                        DragMove();
-                    }
-                    catch { }
-                    finally
-                    {
-                        isDragging = false;
-                    }
-
-                    CheckDocking();
-                    if (PositionChangedAction != null) PositionChangedAction(Left, Top);
+                    CaptureMouse();
+                    e.Handled = true;
                 }
+            };
+
+            MouseMove += (s, e) =>
+            {
+                if (!isDragging || e.LeftButton != MouseButtonState.Pressed) return;
+                System.Windows.Point current = e.GetPosition(this);
+                double dx = current.X - dragStartPoint.X;
+                double dy = current.Y - dragStartPoint.Y;
+                if (Math.Abs(dx) > 0.5 || Math.Abs(dy) > 0.5)
+                {
+                    dragMoved = true;
+                    Left += dx;
+                    Top += dy;
+                }
+            };
+
+            MouseLeftButtonUp += (s, e) =>
+            {
+                if (!isDragging) return;
+                ReleaseMouseCapture();
+                isDragging = false;
+                CheckDocking();
+                if (PositionChangedAction != null) PositionChangedAction(Left, Top);
+                if (!dragMoved && !isRefreshing && RefreshQuotaAction != null) RefreshQuotaAction();
+                e.Handled = true;
             };
 
             MouseDoubleClick += (s, e) =>
             {
                 if (OpenMainWindowAction != null) OpenMainWindowAction();
-            };
-
-            MouseEnter += (s, e) =>
-            {
-                if (isDragging) return;
-                double screenW = SystemParameters.WorkArea.Width;
-                double screenLeft = SystemParameters.WorkArea.Left;
-
-                if (isDockedLeft)
-                {
-                    AnimateLeft(screenLeft);
-                    AnimateOpacity(1.0);
-                }
-                else if (isDockedRight)
-                {
-                    AnimateLeft(screenLeft + screenW - Width);
-                    AnimateOpacity(1.0);
-                }
-                else
-                {
-                    AnimateOpacity(1.0);
-                }
-            };
-
-            MouseLeave += (s, e) =>
-            {
-                if (isDragging) return;
-                double screenW = SystemParameters.WorkArea.Width;
-                double screenLeft = SystemParameters.WorkArea.Left;
-
-                if (isDockedLeft)
-                {
-                    AnimateLeft(screenLeft - (Width - 18));
-                    AnimateOpacity(0.55);
-                }
-                else if (isDockedRight)
-                {
-                    AnimateLeft(screenLeft + screenW - 18);
-                    AnimateOpacity(0.55);
-                }
             };
 
             // Context Menu
@@ -565,6 +470,7 @@ namespace AntigravityDesktopClient
             this.isDarkTheme = isDark;
             Dispatcher.Invoke((Action)delegate
             {
+                Foreground = new SolidColorBrush(isDark ? System.Windows.Media.Color.FromRgb(248, 250, 252) : System.Windows.Media.Color.FromRgb(15, 23, 42));
                 if (pillBorder != null)
                 {
                     if (isDark)
@@ -603,132 +509,37 @@ namespace AntigravityDesktopClient
                     txtQuotaPercent.Foreground = new SolidColorBrush(isDark ? System.Windows.Media.Color.FromRgb(248, 250, 252) : System.Windows.Media.Color.FromRgb(15, 23, 42));
                 }
 
-                if (dividerBlock != null)
-                {
-                    dividerBlock.Foreground = new SolidColorBrush(isDark ? System.Windows.Media.Color.FromArgb(120, 71, 85, 105) : System.Windows.Media.Color.FromArgb(140, 203, 213, 225));
-                }
-
-                if (iconBolt != null)
-                {
-                    iconBolt.Fill = new SolidColorBrush(isDark ? System.Windows.Media.Color.FromRgb(251, 191, 36) : System.Windows.Media.Color.FromRgb(217, 119, 6));
-                }
-
-                if (iconTimer != null)
-                {
-                    iconTimer.Fill = new SolidColorBrush(isDark ? System.Windows.Media.Color.FromRgb(52, 211, 153) : System.Windows.Media.Color.FromRgb(5, 150, 105));
-                }
-
-                UpdateData(lastTps, lastTtft, lastQuota5h);
+                UpdateQuota(lastQuota5h);
             });
         }
 
         public void CheckDocking()
         {
             if (isDragging) return;
-
-            double screenW = SystemParameters.WorkArea.Width;
-            double screenLeft = SystemParameters.WorkArea.Left;
-            double currentLeft = Left;
-
-            if (currentLeft <= screenLeft + 20)
-            {
-                isDockedLeft = true;
-                isDockedRight = false;
-                BeginAnimation(Window.LeftProperty, null);
-                Left = screenLeft;
-            }
-            else if (currentLeft + Width >= screenLeft + screenW - 20)
-            {
-                isDockedLeft = false;
-                isDockedRight = true;
-                BeginAnimation(Window.LeftProperty, null);
-                Left = screenLeft + screenW - Width;
-            }
-            else
-            {
-                isDockedLeft = false;
-                isDockedRight = false;
-                BeginAnimation(Window.LeftProperty, null);
-                BeginAnimation(Window.OpacityProperty, null);
-                Opacity = 1.0;
-            }
+            Rect area = SystemParameters.WorkArea;
+            BeginAnimation(Window.LeftProperty, null);
+            BeginAnimation(Window.TopProperty, null);
+            Left = Math.Max(area.Left, Math.Min(Left, area.Right - Width));
+            Top = Math.Max(area.Top, Math.Min(Top, area.Bottom - Height));
+            Opacity = 1.0;
         }
 
-        private void AnimateLeft(double targetLeft)
+        public void SetRefreshing(bool refreshing)
         {
-            var anim = new System.Windows.Media.Animation.DoubleAnimation
-            {
-                From = Left,
-                To = targetLeft,
-                Duration = TimeSpan.FromMilliseconds(180),
-                DecelerationRatio = 0.8,
-                FillBehavior = System.Windows.Media.Animation.FillBehavior.Stop
-            };
-            anim.Completed += (s, e) =>
-            {
-                BeginAnimation(Window.LeftProperty, null);
-                Left = targetLeft;
-            };
-            BeginAnimation(Window.LeftProperty, anim);
+            isRefreshing = refreshing;
         }
 
-        private void AnimateOpacity(double targetOpacity)
+        public void UpdateQuota(int quota5h)
         {
-            var anim = new System.Windows.Media.Animation.DoubleAnimation
-            {
-                From = Opacity,
-                To = targetOpacity,
-                Duration = TimeSpan.FromMilliseconds(180),
-                FillBehavior = System.Windows.Media.Animation.FillBehavior.Stop
-            };
-            anim.Completed += (s, e) =>
-            {
-                BeginAnimation(Window.OpacityProperty, null);
-                Opacity = targetOpacity;
-            };
-            BeginAnimation(Window.OpacityProperty, anim);
-        }
-
-        public void UpdateTelemetry(double tps, int ttft)
-        {
-            UpdateData(tps, ttft, lastQuota5h);
-        }
-
-        public void UpdateData(double tps, int ttft, int quota5h)
-        {
-            lastTps = tps;
-            lastTtft = ttft;
             lastQuota5h = quota5h;
 
             Dispatcher.Invoke((Action)delegate
             {
-                if (tps > 0)
-                {
-                    txtTps.Text = string.Format("{0:0.0} t/s", tps);
-                    txtTps.Foreground = new SolidColorBrush(isDarkTheme ? System.Windows.Media.Color.FromRgb(56, 189, 248) : System.Windows.Media.Color.FromRgb(37, 99, 235));
-                }
-                else
-                {
-                    txtTps.Text = "-- t/s";
-                    txtTps.Foreground = new SolidColorBrush(isDarkTheme ? System.Windows.Media.Color.FromRgb(148, 163, 184) : System.Windows.Media.Color.FromRgb(100, 116, 139));
-                }
-
-                if (ttft > 0)
-                {
-                    txtTtft.Text = string.Format("{0} ms", ttft);
-                    txtTtft.Foreground = new SolidColorBrush(isDarkTheme ? System.Windows.Media.Color.FromRgb(52, 211, 153) : System.Windows.Media.Color.FromRgb(5, 150, 105));
-                }
-                else
-                {
-                    txtTtft.Text = "-- ms";
-                    txtTtft.Foreground = new SolidColorBrush(isDarkTheme ? System.Windows.Media.Color.FromRgb(148, 163, 184) : System.Windows.Media.Color.FromRgb(100, 116, 139));
-                }
-
                 // Update 5-Hour Quota Single Ring
                 if (quota5h >= 0)
                 {
                     double hAngle = Math.Min(quota5h, 100) * 359.9 / 100.0;
-                    pathQuotaArc.Data = CreateArcGeometry(17, 17, 14, 0, Math.Max(hAngle, 1.0));
+                    pathQuotaArc.Data = CreateArcGeometry(21, 21, 18, 0, Math.Max(hAngle, 1.0));
                     pathQuotaArc.Stroke = (quota5h >= 50)
                         ? new SolidColorBrush(System.Windows.Media.Color.FromRgb(6, 182, 212)) // Cyan
                         : ((quota5h >= 20)
@@ -736,13 +547,13 @@ namespace AntigravityDesktopClient
                             : new SolidColorBrush(System.Windows.Media.Color.FromRgb(244, 63, 94))); // Rose
 
                     txtQuotaPercent.Text = quota5h + "%";
-                    txtQuotaPercent.FontSize = (quota5h == 100) ? 7.8 : 8.8;
+                    txtQuotaPercent.FontSize = (quota5h == 100) ? 9.3 : 10.5;
                 }
                 else
                 {
                     pathQuotaArc.Data = null;
                     txtQuotaPercent.Text = "--%";
-                    txtQuotaPercent.FontSize = 8.2;
+                    txtQuotaPercent.FontSize = 10;
                 }
             });
         }
@@ -759,6 +570,8 @@ namespace AntigravityDesktopClient
         private JavaScriptSerializer jsonSerializer = new JavaScriptSerializer();
         private bool isOAuthPolling = false;
         private bool isCoreRunning = false;
+        private bool isQuotaRefreshing = false;
+        private bool isExiting = false;
         private bool autoRoundRobin = true;
         private string activeAccountId = "";
         private string lastActiveAccountId = "";
@@ -779,8 +592,10 @@ namespace AntigravityDesktopClient
         private TextBlock txtCodexStatus;
         private TextBlock txtMetricCore;
         private TextBlock txtMetricAccounts;
-        private TextBlock txtMetricThroughput;
-        private TextBlock txtMetricLatency;
+        private TextBlock txtMetricRouting;
+        private TextBlock txtMetricRoutingDetail;
+        private TextBlock txtMetricChannels;
+        private TextBlock txtMetricChannelsDetail;
         private Border badgeMode;
         private TextBlock txtMode;
         private Border toastContainer;
@@ -794,6 +609,11 @@ namespace AntigravityDesktopClient
         private ScrollViewer proxySettingsScroll;
         private RadioButton rbProxyModeDefault;
         private RadioButton rbProxyModeIsolated;
+        private string currentNetworkBackend = "embedded-mihomo";
+        private TextBox txtChannelLimit;
+        private CheckBox chkManualPorts;
+        private TextBox txtManualPorts;
+        private TextBlock txtPlannedPorts;
         private TextBox txtProxySubUrl;
         private List<Dictionary<string, object>> customSingleNodes = new List<Dictionary<string, object>>();
         private StackPanel panelCustomNodesList;
@@ -1079,7 +899,7 @@ namespace AntigravityDesktopClient
             trayModelsMenu.DropDownItems.Add(new System.Windows.Forms.ToolStripMenuItem("正在同步模型列表...", null, (s, e) => { }));
             trayContextMenu.Items.Add(trayModelsMenu);
 
-            trayHudMenu = new System.Windows.Forms.ToolStripMenuItem((showFloatingHud ? "✓ " : "    ") + "桌面测速悬浮窗", null, (s, e) => ToggleFloatingHud(!showFloatingHud)) { Margin = new System.Windows.Forms.Padding(0, 1, 0, 1) };
+            trayHudMenu = new System.Windows.Forms.ToolStripMenuItem((showFloatingHud ? "✓ " : "    ") + "桌面额度悬浮窗", null, (s, e) => ToggleFloatingHud(!showFloatingHud)) { Margin = new System.Windows.Forms.Padding(0, 1, 0, 1) };
             trayContextMenu.Items.Add(trayHudMenu);
 
             trayContextMenu.Items.Add(new System.Windows.Forms.ToolStripMenuItem("⚙️ 偏好设置", null, (s, e) => { ShowAndActivate(); OpenSettingsModal(); }) { Margin = new System.Windows.Forms.Padding(0, 1, 0, 1) });
@@ -1096,13 +916,16 @@ namespace AntigravityDesktopClient
 
         private void InitializeComponent()
         {
+            double availableWidth = Math.Max(1, SystemParameters.WorkArea.Width - 24);
+            double availableHeight = Math.Max(1, SystemParameters.WorkArea.Height - 24);
             Title = "Antigravity Bridge Codex (ABC)";
-            Width = 1060;
-            Height = 750;
-            MinWidth = 960;
-            MinHeight = 660;
+            Width = Math.Min(1060, availableWidth);
+            Height = Math.Min(750, availableHeight);
+            MinWidth = Math.Min(900, availableWidth);
+            MinHeight = Math.Min(620, availableHeight);
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
-            FontFamily = new System.Windows.Media.FontFamily("Microsoft YaHei UI, Segoe UI, sans-serif");
+            FontFamily = new System.Windows.Media.FontFamily("Microsoft YaHei UI");
+            FontSize = 12;
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
@@ -1116,6 +939,7 @@ namespace AntigravityDesktopClient
             BuildUI();
 
             StateChanged += MainWindow_StateChanged;
+            SizeChanged += (s, e) => ApplyResponsiveLayout();
             Closing += MainWindow_Closing;
         }
 
@@ -1232,8 +1056,11 @@ namespace AntigravityDesktopClient
 
             metricsGrid.Children.Add(CreateMetricCard("CORE", isCoreRunning ? "ON" : "OFF", "CLIProxyAPI 核心", 0, out txtMetricCore));
             metricsGrid.Children.Add(CreateMetricCard("ACCOUNTS", "0", "已挂载凭据", 1, out txtMetricAccounts));
-            metricsGrid.Children.Add(CreateMetricCard("THROUGHPUT", "--", "实时吞吐均速", 2, out txtMetricThroughput));
-            metricsGrid.Children.Add(CreateMetricCard("LATENCY", "--", "首字延迟 TTFT", 3, out txtMetricLatency));
+            metricsGrid.Children.Add(CreateMetricCard("ROUTING", "未配置", "等待账号路由", 2, out txtMetricRouting, out txtMetricRoutingDetail));
+            Border channelsMetricCard = CreateMetricCard("CHANNELS", "0 / 5", "尚未建立独立通道", 3, out txtMetricChannels, out txtMetricChannelsDetail);
+            channelsMetricCard.Cursor = Cursors.Hand;
+            channelsMetricCard.MouseLeftButtonUp += (s, e) => SwitchToView("proxy");
+            metricsGrid.Children.Add(channelsMetricCard);
             body.Children.Add(metricsGrid);
 
             // Section 1: Hero Launch Card
@@ -1244,8 +1071,7 @@ namespace AntigravityDesktopClient
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(16),
                 Padding = new Thickness(24),
-                Margin = new Thickness(0, 0, 0, 20),
-                Effect = new DropShadowEffect { Color = System.Windows.Media.Color.FromRgb(15, 23, 42), BlurRadius = 16, Opacity = isDarkMode ? 0.2 : 0.04, ShadowDepth = 2 }
+                Margin = new Thickness(0, 0, 0, 20)
             };
             Grid heroGrid = new Grid();
             heroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -1293,12 +1119,13 @@ namespace AntigravityDesktopClient
 
             txtCodexStatus = new TextBlock
             {
-                Text = "保留官方登录与历史会话，点击启动按钮将自动应用 API Service 配置。使用完毕关闭 Codex 桌面端窗口即可自动无感还原。",
+                Text = "",
                 FontSize = 12,
                 Foreground = new SolidColorBrush(ColTextMuted),
                 TextWrapping = TextWrapping.Wrap,
                 LineHeight = 18,
-                Margin = new Thickness(0, 0, 0, 14)
+                Margin = new Thickness(0, 0, 0, 14),
+                Visibility = Visibility.Collapsed
             };
             heroLeft.Children.Add(txtCodexStatus);
 
@@ -1324,8 +1151,7 @@ namespace AntigravityDesktopClient
                 Background = new SolidColorBrush(ColPrimary),
                 Foreground = System.Windows.Media.Brushes.White,
                 BorderThickness = new Thickness(0),
-                Cursor = Cursors.Hand,
-                Effect = new DropShadowEffect { Color = ColPrimary, BlurRadius = 20, Opacity = 0.35, ShadowDepth = 3 }
+                Cursor = Cursors.Hand
             };
             ControlTemplate btnTemplate = new ControlTemplate(typeof(Button));
             FrameworkElementFactory borderFactory = new FrameworkElementFactory(typeof(Border));
@@ -1466,8 +1292,7 @@ namespace AntigravityDesktopClient
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, -40, 0, 0),
                 Visibility = Visibility.Collapsed,
-                Opacity = 0,
-                Effect = new DropShadowEffect { Color = System.Windows.Media.Color.FromRgb(15, 23, 42), BlurRadius = 32, Opacity = 0.22, ShadowDepth = 6 }
+                Opacity = 0
             };
             Grid.SetRowSpan(toastContainer, 3);
             Panel.SetZIndex(toastContainer, 9999);
@@ -1523,8 +1348,7 @@ namespace AntigravityDesktopClient
                 BorderBrush = new SolidColorBrush(ColBorder),
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(16),
-                Padding = new Thickness(28, 22, 28, 24),
-                Effect = new DropShadowEffect { Color = System.Windows.Media.Color.FromRgb(15, 23, 42), BlurRadius = 32, Opacity = isDarkMode ? 0.45 : 0.16, ShadowDepth = 6 }
+                Padding = new Thickness(28, 22, 28, 24)
             };
 
             StackPanel modalSp = new StackPanel();
@@ -1611,7 +1435,7 @@ namespace AntigravityDesktopClient
 
             chkSettingsFloatingHud = new CheckBox
             {
-                Content = " 开启桌面实时测速悬浮窗 (实时监测 Token/s 与首字延迟)",
+                Content = " 开启桌面额度悬浮窗（仅显示 5H 额度，左键点击刷新）",
                 IsChecked = showFloatingHud,
                 FontSize = 12,
                 FontWeight = FontWeights.SemiBold,
@@ -1733,6 +1557,28 @@ namespace AntigravityDesktopClient
             modalCard.Child = modalSp;
             settingsOverlay.Child = modalCard;
             rootGrid.Children.Add(settingsOverlay);
+
+            ApplyResponsiveLayout();
+        }
+
+        private void ApplyResponsiveLayout()
+        {
+            double currentWidth = ActualWidth > 0 ? ActualWidth : Width;
+            bool compact = currentWidth < 920;
+
+            if (txtTopStatus != null) txtTopStatus.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+            if (dotTopStatus != null) dotTopStatus.Margin = compact ? new Thickness(0, 0, 10, 0) : new Thickness(0, 0, 8, 0);
+            if (topBarBorder != null) topBarBorder.Padding = compact ? new Thickness(18, 0, 18, 0) : new Thickness(28, 0, 28, 0);
+            if (footerBorder != null) footerBorder.Padding = compact ? new Thickness(18, 0, 18, 0) : new Thickness(28, 0, 28, 0);
+            if (mainScroll != null) mainScroll.Padding = compact ? new Thickness(18, 16, 18, 18) : new Thickness(28, 20, 28, 20);
+            if (proxySettingsScroll != null) proxySettingsScroll.Padding = compact ? new Thickness(18, 16, 18, 18) : new Thickness(28, 24, 28, 28);
+        }
+
+        private void SetCodexStatus(string message)
+        {
+            if (txtCodexStatus == null) return;
+            txtCodexStatus.Text = message ?? "";
+            txtCodexStatus.Visibility = string.IsNullOrWhiteSpace(message) ? Visibility.Collapsed : Visibility.Visible;
         }
 
         private void ShowToast(string message)
@@ -1768,6 +1614,12 @@ namespace AntigravityDesktopClient
 
         private Border CreateMetricCard(string label, string value, string subtext, int column, out TextBlock valBlock)
         {
+            TextBlock ignored;
+            return CreateMetricCard(label, value, subtext, column, out valBlock, out ignored);
+        }
+
+        private Border CreateMetricCard(string label, string value, string subtext, int column, out TextBlock valBlock, out TextBlock subBlock)
+        {
             Border card = new Border
             {
                 Background = new SolidColorBrush(ColCard),
@@ -1775,16 +1627,15 @@ namespace AntigravityDesktopClient
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(12),
                 Padding = new Thickness(18, 14, 18, 14),
-                Margin = new Thickness(column == 0 ? 0 : 6, 0, column == 3 ? 0 : 6, 0),
-                Effect = new DropShadowEffect { Color = System.Windows.Media.Color.FromRgb(15, 23, 42), BlurRadius = 10, Opacity = 0.03, ShadowDepth = 1 }
+                Margin = new Thickness(column == 0 ? 0 : 6, 0, column == 3 ? 0 : 6, 0)
             };
             StackPanel sp = new StackPanel();
             TextBlock lbl = new TextBlock { Text = label, FontFamily = new System.Windows.Media.FontFamily("Consolas"), FontSize = 10, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(ColTextMuted), Margin = new Thickness(0, 0, 0, 4) };
             valBlock = new TextBlock { Text = value, FontSize = 22, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(ColTextMain), Margin = new Thickness(0, 0, 0, 2) };
-            TextBlock sub = new TextBlock { Text = subtext, FontSize = 11, Foreground = new SolidColorBrush(ColTextMuted) };
+            subBlock = new TextBlock { Text = subtext, FontSize = 11, Foreground = new SolidColorBrush(ColTextMuted), TextTrimming = TextTrimming.CharacterEllipsis };
             sp.Children.Add(lbl);
             sp.Children.Add(valBlock);
-            sp.Children.Add(sub);
+            sp.Children.Add(subBlock);
             card.Child = sp;
             Grid.SetColumn(card, column);
             return card;
@@ -1797,19 +1648,28 @@ namespace AntigravityDesktopClient
                 Content = text,
                 Background = new SolidColorBrush(bg),
                 Foreground = fg,
+                FontFamily = new System.Windows.Media.FontFamily("Microsoft YaHei UI"),
                 FontSize = fontSize,
                 FontWeight = bold ? FontWeights.Bold : FontWeights.Normal,
                 Cursor = Cursors.Hand,
-                BorderThickness = new Thickness(0)
+                BorderThickness = new Thickness(0),
+                UseLayoutRounding = true,
+                SnapsToDevicePixels = true
             };
+            TextOptions.SetTextRenderingMode(btn, TextRenderingMode.ClearType);
+            TextOptions.SetTextFormattingMode(btn, TextFormattingMode.Display);
+            TextOptions.SetTextHintingMode(btn, TextHintingMode.Fixed);
+            RenderOptions.SetClearTypeHint(btn, ClearTypeHint.Enabled);
             ControlTemplate template = new ControlTemplate(typeof(Button));
             FrameworkElementFactory border = new FrameworkElementFactory(typeof(Border));
             border.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
             border.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Button.BackgroundProperty));
-            border.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Button.PaddingProperty));
+            border.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Button.BorderBrushProperty));
+            border.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Button.BorderThicknessProperty));
             FrameworkElementFactory presenter = new FrameworkElementFactory(typeof(ContentPresenter));
             presenter.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
             presenter.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+            presenter.SetValue(FrameworkElement.MarginProperty, new TemplateBindingExtension(Button.PaddingProperty));
             border.AppendChild(presenter);
             template.VisualTree = border;
             btn.Template = template;
@@ -2001,8 +1861,8 @@ namespace AntigravityDesktopClient
         {
             if (settingsOverlay != null)
             {
-                var fadeOut = new System.Windows.Media.Animation.DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(150));
-                fadeOut.Completed += (s, e) => { settingsOverlay.Visibility = Visibility.Collapsed; };
+                var fadeOut = new System.Windows.Media.Animation.DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(180));
+                fadeOut.Completed += (s, e) => settingsOverlay.Visibility = Visibility.Collapsed;
                 settingsOverlay.BeginAnimation(UIElement.OpacityProperty, fadeOut);
             }
         }
@@ -2117,6 +1977,7 @@ namespace AntigravityDesktopClient
                     floatingHud.OpenMainWindowAction = () => ShowAndActivate();
                     floatingHud.OpenSettingsAction = () => { ShowAndActivate(); OpenSettingsModal(); };
                     floatingHud.CloseHudAction = () => ToggleFloatingHud(false);
+                    floatingHud.RefreshQuotaAction = RefreshQuota;
                     floatingHud.SelectModelAction = (mId) => OnModelSelected(mId);
                     floatingHud.PositionChangedAction = (x, y) =>
                     {
@@ -2150,7 +2011,7 @@ namespace AntigravityDesktopClient
             }
 
             if (chkSettingsFloatingHud != null) chkSettingsFloatingHud.IsChecked = showFloatingHud;
-            if (trayHudMenu != null) trayHudMenu.Text = (showFloatingHud ? "✓ " : "    ") + "桌面测速悬浮窗";
+            if (trayHudMenu != null) trayHudMenu.Text = (showFloatingHud ? "✓ " : "    ") + "桌面额度悬浮窗";
             SaveUiPreferences();
         }
 
@@ -2281,8 +2142,10 @@ namespace AntigravityDesktopClient
 
         private void MainWindow_Closing(object sender, System.ComponentModel.CancelEventArgs e)
         {
+            if (isExiting) return;
             if (closeAction == "exit")
             {
+                e.Cancel = true;
                 ExitApplication();
                 return;
             }
@@ -2298,33 +2161,53 @@ namespace AntigravityDesktopClient
 
         private void ExitApplication()
         {
+            if (isExiting) return;
+            isExiting = true;
+            if (refreshTimer != null) refreshTimer.Stop();
             trayIcon.Visible = false;
             try
             {
                 if (floatingHud != null)
                 {
-                    floatingHud.Close();
+                    floatingHud.Hide();
                 }
             }
             catch { }
+            Hide();
 
-            try
+            ThreadPool.QueueUserWorkItem((state) =>
             {
-                SendApiPost("api/codex/restore", "{}");
-                Thread.Sleep(300);
-            }
-            catch { }
-
-            try
-            {
-                if (nodeProcess != null && !nodeProcess.HasExited)
+                try
                 {
-                    nodeProcess.Kill();
+                    SendApiPost("api/codex/restore", "{\"skipIfInactive\":true}", 8000);
                 }
-            }
-            catch { }
+                catch { }
 
-            System.Windows.Application.Current.Shutdown();
+                try
+                {
+                    if (nodeProcess != null && !nodeProcess.HasExited)
+                    {
+                        ProcessStartInfo stopTree = new ProcessStartInfo
+                        {
+                            FileName = "taskkill.exe",
+                            Arguments = "/PID " + nodeProcess.Id + " /T /F",
+                            CreateNoWindow = true,
+                            UseShellExecute = false,
+                            WindowStyle = ProcessWindowStyle.Hidden
+                        };
+                        using (Process stopProcess = Process.Start(stopTree))
+                        {
+                            stopProcess.WaitForExit(1500);
+                        }
+                    }
+                }
+                catch { }
+
+                Dispatcher.BeginInvoke((Action)delegate
+                {
+                    System.Windows.Application.Current.Shutdown();
+                });
+            });
         }
 
         private void CleanupStaleBackendProcesses()
@@ -2573,66 +2456,6 @@ namespace AntigravityDesktopClient
                 txtMode.Foreground = new SolidColorBrush(isDarkMode ? ColAmber : System.Windows.Media.Color.FromRgb(180, 83, 9));
             }
 
-            // Real-time Session Telemetry (Throughput & Latency)
-            var telemetry = data.ContainsKey("telemetry") ? data["telemetry"] as Dictionary<string, object> : null;
-            double avgTps = 0;
-            int avgTtft = 0;
-            double lastTps = 0;
-            int lastTtft = 0;
-            bool isEstimated = false;
-            string tokenSource = "api-usage";
-
-            if (telemetry != null)
-            {
-                if (telemetry.ContainsKey("avgTokensPerSec") && telemetry["avgTokensPerSec"] != null)
-                {
-                    double.TryParse(telemetry["avgTokensPerSec"].ToString(), out avgTps);
-                }
-                if (telemetry.ContainsKey("avgTtftMs") && telemetry["avgTtftMs"] != null)
-                {
-                    int.TryParse(telemetry["avgTtftMs"].ToString(), out avgTtft);
-                }
-                if (telemetry.ContainsKey("lastTokensPerSec") && telemetry["lastTokensPerSec"] != null)
-                {
-                    double.TryParse(telemetry["lastTokensPerSec"].ToString(), out lastTps);
-                }
-                if (telemetry.ContainsKey("lastTtftMs") && telemetry["lastTtftMs"] != null)
-                {
-                    int.TryParse(telemetry["lastTtftMs"].ToString(), out lastTtft);
-                }
-                if (telemetry.ContainsKey("lastEstimated") && telemetry["lastEstimated"] != null)
-                {
-                    isEstimated = Convert.ToBoolean(telemetry["lastEstimated"]);
-                }
-                if (telemetry.ContainsKey("lastTokenSource") && telemetry["lastTokenSource"] != null)
-                {
-                    tokenSource = telemetry["lastTokenSource"].ToString();
-                }
-            }
-
-            if (avgTps > 0)
-            {
-                string prefix = isEstimated ? "~" : "";
-                string sourceLabel = tokenSource == "api-usage" ? "API usage (官方精确)" : "估算";
-                txtMetricThroughput.Text = prefix + avgTps.ToString("0.0") + " t/s";
-                txtMetricThroughput.Foreground = new SolidColorBrush(ColPrimary);
-                txtMetricThroughput.ToolTip = string.Format("会话全局加权均速: {0}{1:0.0} t/s\n最近单次: {2:0.0} t/s\nToken 数据源: {3}", prefix, avgTps, lastTps, sourceLabel);
-
-                txtMetricLatency.Text = avgTtft.ToString() + " ms";
-                txtMetricLatency.Foreground = new SolidColorBrush(ColGreen);
-                txtMetricLatency.ToolTip = string.Format("会话平均首字延迟: {0} ms (最近单次: {1} ms)", avgTtft, lastTtft);
-            }
-            else
-            {
-                txtMetricThroughput.Text = "-- t/s";
-                txtMetricThroughput.Foreground = new SolidColorBrush(ColTextMuted);
-                txtMetricThroughput.ToolTip = "暂无活跃生成测速数据";
-
-                txtMetricLatency.Text = "-- ms";
-                txtMetricLatency.Foreground = new SolidColorBrush(ColTextMuted);
-                txtMetricLatency.ToolTip = "暂无活跃生成延迟数据";
-            }
-
             // Settings & Round-Robin Mode
             var settings = data.ContainsKey("settings") ? data["settings"] as Dictionary<string, object> : null;
             string currentModel = settings != null && settings.ContainsKey("defaultModel") ? settings["defaultModel"].ToString() : "gemini-3.7-flash-high";
@@ -2653,6 +2476,90 @@ namespace AntigravityDesktopClient
             // Accounts List & Quota for Floating HUD
             var accounts = data.ContainsKey("accounts") ? data["accounts"] as ArrayList : null;
             txtMetricAccounts.Text = accounts != null ? accounts.Count.ToString() : "0";
+
+            string friendlyModel = GetFriendlyModelName(currentModel);
+            if (autoRoundRobin)
+            {
+                int accountCount = accounts != null ? accounts.Count : 0;
+                txtMetricRouting.Text = "自动轮询";
+                txtMetricRoutingDetail.Text = string.Format("{0} 个账号 · {1}", accountCount, friendlyModel);
+                txtMetricRouting.ToolTip = "所有可用账号由 Bridge 自动轮询，模型：" + friendlyModel;
+            }
+            else
+            {
+                string accountLabel = "固定账号";
+                Dictionary<string, object> activeAccount = null;
+                if (accounts != null)
+                {
+                    for (int i = 0; i < accounts.Count; i++)
+                    {
+                        var account = accounts[i] as Dictionary<string, object>;
+                        if (account == null) continue;
+                        string id = account.ContainsKey("id") ? account["id"].ToString() : "";
+                        string email = account.ContainsKey("email") ? account["email"].ToString() : "";
+                        string name = account.ContainsKey("name") ? account["name"].ToString() : "";
+                        if (id == activeAccountId || email == activeAccountId || name == activeAccountId || (string.IsNullOrEmpty(activeAccountId) && i == 0))
+                        {
+                            activeAccount = account;
+                            accountLabel = "账号 #" + (i + 1).ToString();
+                            break;
+                        }
+                    }
+                }
+
+                Dictionary<string, object> binding = null;
+                var accountProxies = settings != null && settings.ContainsKey("accountProxies") ? settings["accountProxies"] as Dictionary<string, object> : null;
+                if (accountProxies != null)
+                {
+                    var keys = new List<string>();
+                    if (!string.IsNullOrEmpty(activeAccountId)) keys.Add(activeAccountId);
+                    if (activeAccount != null)
+                    {
+                        foreach (string keyName in new[] { "email", "id", "name" })
+                        {
+                            if (activeAccount.ContainsKey(keyName) && activeAccount[keyName] != null) keys.Add(activeAccount[keyName].ToString());
+                        }
+                    }
+                    foreach (string key in keys)
+                    {
+                        if (accountProxies.ContainsKey(key))
+                        {
+                            binding = accountProxies[key] as Dictionary<string, object>;
+                            if (binding != null) break;
+                        }
+                    }
+                }
+
+                string routeName = binding != null && binding.ContainsKey("name") ? binding["name"].ToString() : "未绑定出口";
+                string routePort = binding != null && binding.ContainsKey("port") ? binding["port"].ToString() : "--";
+                txtMetricRouting.Text = accountLabel;
+                txtMetricRoutingDetail.Text = string.Format("{0} · {1}", routeName, routePort == "--" ? friendlyModel : "端口 " + routePort);
+                txtMetricRouting.ToolTip = string.Format("{0}\n模型：{1}\n出口：{2}\n端口：{3}", accountLabel, friendlyModel, routeName, routePort);
+            }
+            txtMetricRouting.Foreground = new SolidColorBrush(ColPrimary);
+
+            var network = data.ContainsKey("network") ? data["network"] as Dictionary<string, object> : null;
+            int channelCapacity = network != null && network.ContainsKey("capacity") ? Convert.ToInt32(network["capacity"]) : 5;
+            int configuredChannels = network != null && network.ContainsKey("configured") ? Convert.ToInt32(network["configured"]) : 0;
+            int listeningChannels = network != null && network.ContainsKey("listening") ? Convert.ToInt32(network["listening"]) : 0;
+            int failedChannels = network != null && network.ContainsKey("failed") ? Convert.ToInt32(network["failed"]) : 0;
+            txtMetricChannels.Text = string.Format("{0} / {1}", configuredChannels, channelCapacity);
+            if (configuredChannels == 0)
+            {
+                txtMetricChannelsDetail.Text = "尚未建立独立通道";
+                txtMetricChannels.Foreground = new SolidColorBrush(ColTextMuted);
+            }
+            else if (failedChannels == 0)
+            {
+                txtMetricChannelsDetail.Text = listeningChannels + " 个端口正常监听";
+                txtMetricChannels.Foreground = new SolidColorBrush(ColGreen);
+            }
+            else
+            {
+                txtMetricChannelsDetail.Text = string.Format("{0} 正常 · {1} 异常", listeningChannels, failedChannels);
+                txtMetricChannels.Foreground = new SolidColorBrush(ColRed);
+            }
+            txtMetricChannels.ToolTip = txtMetricChannelsDetail.Text + "；点击代理配置可查看各端口绑定";
 
             int hud5h = -1;
             int hudWeekly = -1;
@@ -2726,12 +2633,9 @@ namespace AntigravityDesktopClient
             }
             lastActiveAccountId = activeAccountId;
 
-            double hudTps = lastTps > 0 ? lastTps : avgTps;
-            int hudTtft = lastTtft > 0 ? lastTtft : avgTtft;
-
             if (floatingHud != null && floatingHud.IsVisible)
             {
-                floatingHud.UpdateData(hudTps, hudTtft, hud5h);
+                floatingHud.UpdateQuota(hud5h);
             }
 
             // Models
@@ -2868,8 +2772,7 @@ namespace AntigravityDesktopClient
                     BorderBrush = new SolidColorBrush(ColBorder),
                     BorderThickness = new Thickness(1),
                     CornerRadius = new CornerRadius(12),
-                    Padding = new Thickness(24),
-                    Effect = new DropShadowEffect { Color = System.Windows.Media.Color.FromRgb(15, 23, 42), BlurRadius = 10, Opacity = 0.03, ShadowDepth = 1 }
+                    Padding = new Thickness(24)
                 };
                 emptyCard.Child = new TextBlock
                 {
@@ -2941,8 +2844,7 @@ namespace AntigravityDesktopClient
                 BorderBrush = (!autoRoundRobin && isThisAccountActive) ? new SolidColorBrush(ColPrimary) : new SolidColorBrush(ColBorder),
                 BorderThickness = new Thickness((!autoRoundRobin && isThisAccountActive) ? 1.8 : 1),
                 CornerRadius = new CornerRadius(12),
-                Padding = new Thickness(12, 10, 12, 10),
-                Effect = new DropShadowEffect { Color = (!autoRoundRobin && isThisAccountActive) ? ColPrimary : System.Windows.Media.Color.FromRgb(15, 23, 42), BlurRadius = (!autoRoundRobin && isThisAccountActive) ? 10 : 8, Opacity = (!autoRoundRobin && isThisAccountActive) ? 0.14 : 0.03, ShadowDepth = 1.5 }
+                Padding = new Thickness(12, 10, 12, 10)
             };
 
             if (isClickable)
@@ -3512,7 +3414,7 @@ namespace AntigravityDesktopClient
         private void LaunchCodexService()
         {
             btnLaunchCodex.IsEnabled = false;
-            txtCodexStatus.Text = "正在准备 API Service 环境并唤起 Codex 桌面端...";
+            SetCodexStatus("正在准备 API Service 环境并唤起 Codex 桌面端...");
             ThreadPool.QueueUserWorkItem((state) =>
             {
                 try
@@ -3523,7 +3425,7 @@ namespace AntigravityDesktopClient
                     SendApiPost("api/codex/launch", "{\"model\":\"" + selModel + "\"}");
                     Dispatcher.Invoke((Action)delegate
                     {
-                        txtCodexStatus.Text = "Codex 桌面端已启动！关闭 Codex 窗口后将自动无感恢复官方配置。";
+                        SetCodexStatus("Codex 桌面端已启动！关闭 Codex 窗口后将自动无感恢复官方配置。");
                         btnLaunchCodex.IsEnabled = true;
 
                         if (minimizeOnCodexLaunch)
@@ -3542,7 +3444,7 @@ namespace AntigravityDesktopClient
                 {
                     Dispatcher.Invoke((Action)delegate
                     {
-                        txtCodexStatus.Text = "启动失败: " + ex.Message;
+                        SetCodexStatus("启动失败: " + ex.Message);
                         btnLaunchCodex.IsEnabled = true;
                     });
                 }
@@ -3552,7 +3454,7 @@ namespace AntigravityDesktopClient
         private void RestoreOfficialConfig()
         {
             btnRestore.IsEnabled = false;
-            txtCodexStatus.Text = "正在执行官方配置还原与历史记录净化...";
+            SetCodexStatus("正在执行官方配置还原与历史记录净化...");
             ThreadPool.QueueUserWorkItem((state) =>
             {
                 try
@@ -3560,7 +3462,7 @@ namespace AntigravityDesktopClient
                     SendApiPost("api/codex/restore", "{}");
                     Dispatcher.Invoke((Action)delegate
                     {
-                        txtCodexStatus.Text = "已成功确认并恢复官方 OpenAI 默认配置与纯净历史记录。";
+                        SetCodexStatus("已成功确认并恢复官方 OpenAI 默认配置与纯净历史记录。");
                         btnRestore.IsEnabled = true;
                         FetchDashboardData();
                     });
@@ -3569,7 +3471,7 @@ namespace AntigravityDesktopClient
                 {
                     Dispatcher.Invoke((Action)delegate
                     {
-                        txtCodexStatus.Text = "恢复失败: " + ex.Message;
+                        SetCodexStatus("恢复失败: " + ex.Message);
                         btnRestore.IsEnabled = true;
                     });
                 }
@@ -3665,7 +3567,7 @@ namespace AntigravityDesktopClient
 
             StackPanel titleSp = new StackPanel();
             titleSp.Children.Add(new TextBlock { Text = "🌐 代理配置", FontSize = 20, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(ColTextMain), Margin = new Thickness(0, 0, 0, 4) });
-            titleSp.Children.Add(new TextBlock { Text = "支持双轨自适应模式：模式 1 默认跟随系统网络；模式 2 导入机场订阅与住宅 ISP 开启多账号物理级独立出口隔离。", FontSize = 12.5, Foreground = new SolidColorBrush(ColTextMuted) });
+            titleSp.Children.Add(new TextBlock { Text = "模式 1 默认跟随系统网络；模式 2 导入机场订阅与住宅 ISP 开启多账号物理级独立出口隔离。", FontSize = 12, Foreground = new SolidColorBrush(ColTextMuted), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 12, 0) });
             Grid.SetColumn(titleSp, 0);
             pageHeader.Children.Add(titleSp);
 
@@ -3751,7 +3653,39 @@ namespace AntigravityDesktopClient
                 Margin = new Thickness(0, 0, 0, 16)
             };
             StackPanel inSp = new StackPanel();
-            inSp.Children.Add(new TextBlock { Text = "02 节点与订阅导入 (仅模式 2 生效)", FontSize = 14.5, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(ColTextMain), Margin = new Thickness(0, 0, 0, 10) });
+            inSp.Children.Add(new TextBlock { Text = "节点与订阅导入", FontSize = 14.5, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(ColTextMain), Margin = new Thickness(0, 0, 0, 10) });
+
+            Border channelPlanCard = new Border { Background = new SolidColorBrush(ColCardMuted), BorderBrush = new SolidColorBrush(ColBorder), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(12), Margin = new Thickness(0, 0, 0, 14) };
+            StackPanel channelPlanSp = new StackPanel();
+            Grid channelLimitRow = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+            channelLimitRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            channelLimitRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68) });
+            channelLimitRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            TextBlock channelLimitLabel = new TextBlock { Text = "最大独立通道数", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(ColTextMain), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+            Grid.SetColumn(channelLimitLabel, 0);
+            channelLimitRow.Children.Add(channelLimitLabel);
+            txtChannelLimit = new TextBox { Text = "5", Height = 30, MaxLength = 2, FontSize = 12, TextAlignment = TextAlignment.Center, Background = new SolidColorBrush(ColCard), Foreground = new SolidColorBrush(ColTextMain), BorderBrush = new SolidColorBrush(ColBorder), Padding = new Thickness(4), Margin = new Thickness(0, 0, 10, 0) };
+            Grid.SetColumn(txtChannelLimit, 1);
+            channelLimitRow.Children.Add(txtChannelLimit);
+            TextBlock channelLimitHint = new TextBlock { Text = "默认 5。请依据代理商套餐允许的同时设备/并发连接数设置；本地端口数不等同设备数，但会增加并行上游通道。", FontSize = 11, Foreground = new SolidColorBrush(ColTextMuted), TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
+            Grid.SetColumn(channelLimitHint, 2);
+            channelLimitRow.Children.Add(channelLimitHint);
+            channelPlanSp.Children.Add(channelLimitRow);
+
+            chkManualPorts = new CheckBox { Content = "手动指定端口（高级）", FontSize = 11.5, Foreground = new SolidColorBrush(ColTextMain), Margin = new Thickness(0, 2, 0, 6) };
+            channelPlanSp.Children.Add(chkManualPorts);
+            txtManualPorts = new TextBox { Height = 32, FontSize = 12, IsEnabled = false, Background = new SolidColorBrush(ColCard), Foreground = new SolidColorBrush(ColTextMain), BorderBrush = new SolidColorBrush(ColBorder), Padding = new Thickness(8, 4, 8, 4), ToolTip = "例如：18001, 18002。可以只填一部分，其余由系统自动补齐。", Margin = new Thickness(0, 0, 0, 5) };
+            channelPlanSp.Children.Add(txtManualPorts);
+            channelPlanSp.Children.Add(new TextBlock { Text = "可填写部分或全部端口，用逗号分隔；不足的数量由系统从 17892 起自动补齐。允许范围 1024～65535，软件安全上限 50 个通道。", FontSize = 10.5, Foreground = new SolidColorBrush(ColTextMuted), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 5) });
+            txtPlannedPorts = new TextBlock { Text = "端口计划：17892、17893、17894、17895、17896", FontSize = 10.5, Foreground = new SolidColorBrush(ColPrimaryDark), TextWrapping = TextWrapping.Wrap };
+            channelPlanSp.Children.Add(txtPlannedPorts);
+            channelPlanCard.Child = channelPlanSp;
+            inSp.Children.Add(channelPlanCard);
+
+            txtChannelLimit.TextChanged += (s, e) => { UpdateChannelPortPreview(); UpdateSelectedNodesCount(); };
+            txtManualPorts.TextChanged += (s, e) => UpdateChannelPortPreview();
+            chkManualPorts.Checked += (s, e) => { txtManualPorts.IsEnabled = true; UpdateChannelPortPreview(); };
+            chkManualPorts.Unchecked += (s, e) => { txtManualPorts.IsEnabled = false; UpdateChannelPortPreview(); };
 
             // Import Sub-mode selector (Tab-like Pills)
             Border tabBorder = new Border { Background = new SolidColorBrush(ColCardMuted), CornerRadius = new CornerRadius(8), Padding = new Thickness(4), Margin = new Thickness(0, 0, 0, 14) };
@@ -3900,7 +3834,7 @@ namespace AntigravityDesktopClient
             btnSelectRecommended.Click += (s, e) => SelectRecommendedOnly();
             quickBtnRow.Children.Add(btnSelectRecommended);
 
-            Button btnSelectAll = CreateButton("☑️ 全选", ColCardMuted, new SolidColorBrush(ColTextMain), 11);
+            Button btnSelectAll = CreateButton("☑️ 选满上限", ColCardMuted, new SolidColorBrush(ColTextMain), 11);
             btnSelectAll.Padding = new Thickness(10, 4, 10, 4);
             btnSelectAll.Margin = new Thickness(0, 0, 6, 0);
             btnSelectAll.Click += (s, e) => SelectAllNodes(true);
@@ -3942,7 +3876,7 @@ namespace AntigravityDesktopClient
             btnPreparePlan = CreateButton("① 生成端口计划 (已选 0 个)", ColPrimary, System.Windows.Media.Brushes.White, 11.5, true);
             btnPreparePlan.Padding = new Thickness(10, 9, 10, 9);
             btnPreparePlan.Margin = new Thickness(0, 0, 5, 0);
-            btnPreparePlan.Content = "⚡ 一键应用独立通道（已选 0 个）";
+            btnPreparePlan.Content = "⚡ 使用内置 Mihomo 应用独立通道（已选 0 个）";
             btnPreparePlan.Click += (s, e) => PrepareSelectedNodesPlan();
             Grid.SetColumn(btnPreparePlan, 0);
             Grid.SetColumnSpan(btnPreparePlan, 3);
@@ -4145,6 +4079,78 @@ namespace AntigravityDesktopClient
             }
         }
 
+        private bool TryReadChannelSettings(out int channelLimit, out List<int> manualPorts, out string error)
+        {
+            channelLimit = 5;
+            manualPorts = new List<int>();
+            error = "";
+
+            string limitText = txtChannelLimit != null ? txtChannelLimit.Text.Trim() : "5";
+            if (!int.TryParse(limitText, out channelLimit) || channelLimit < 1 || channelLimit > 50)
+            {
+                error = "最大独立通道数必须是 1～50 之间的整数";
+                return false;
+            }
+
+            if (chkManualPorts == null || chkManualPorts.IsChecked != true) return true;
+            string portsText = txtManualPorts != null ? txtManualPorts.Text.Trim() : "";
+            if (string.IsNullOrEmpty(portsText)) return true;
+
+            string[] parts = portsText.Split(new char[] { ',', '，', ';', '；', ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            HashSet<int> seen = new HashSet<int>();
+            foreach (string part in parts)
+            {
+                int port;
+                if (!int.TryParse(part.Trim(), out port) || port < 1024 || port > 65535)
+                {
+                    error = "手动端口必须是 1024～65535 之间的整数";
+                    return false;
+                }
+                if (port == 8787 || port == 8317 || port == 19090)
+                {
+                    error = string.Format("端口 {0} 已被 Bridge 或 Mihomo 保留", port);
+                    return false;
+                }
+                if (!seen.Add(port))
+                {
+                    error = "手动端口不能重复";
+                    return false;
+                }
+                manualPorts.Add(port);
+            }
+            if (manualPorts.Count > channelLimit)
+            {
+                error = string.Format("手动端口数量不能超过通道上限 {0}", channelLimit);
+                return false;
+            }
+            return true;
+        }
+
+        private void UpdateChannelPortPreview()
+        {
+            if (txtPlannedPorts == null) return;
+            int channelLimit;
+            List<int> manualPorts;
+            string error;
+            if (!TryReadChannelSettings(out channelLimit, out manualPorts, out error))
+            {
+                txtPlannedPorts.Text = "⚠️ " + error;
+                txtPlannedPorts.Foreground = new SolidColorBrush(ColRed);
+                return;
+            }
+
+            List<int> plannedPorts = new List<int>(manualPorts);
+            HashSet<int> usedPorts = new HashSet<int>(plannedPorts);
+            for (int port = 17892; plannedPorts.Count < channelLimit && port <= 65535; port++)
+            {
+                if (port == 19090 || usedPorts.Contains(port)) continue;
+                plannedPorts.Add(port);
+                usedPorts.Add(port);
+            }
+            txtPlannedPorts.Text = "端口计划：" + string.Join("、", plannedPorts.ConvertAll(delegate(int port) { return port.ToString(); }).ToArray());
+            txtPlannedPorts.Foreground = new SolidColorBrush(ColPrimaryDark);
+        }
+
         private void FetchCandidateNodes()
         {
             bool isAccountMode = rbImportAccount != null && rbImportAccount.IsChecked == true;
@@ -4152,6 +4158,15 @@ namespace AntigravityDesktopClient
             string apiBase = txtProxyApiBaseUrl != null ? txtProxyApiBaseUrl.Text.Trim() : "";
             string accEmail = txtProxyAccountEmail != null ? txtProxyAccountEmail.Text.Trim() : "";
             string accPass = txtProxyAccountPassword != null ? txtProxyAccountPassword.Password.Trim() : "";
+            int channelLimit;
+            List<int> manualPorts;
+            string channelError;
+            if (!TryReadChannelSettings(out channelLimit, out manualPorts, out channelError))
+            {
+                txtProxySyncStatus.Text = "⚠️ " + channelError;
+                txtProxySyncStatus.Foreground = new SolidColorBrush(ColRed);
+                return;
+            }
 
             if (isAccountMode && (string.IsNullOrEmpty(accEmail) || string.IsNullOrEmpty(accPass)))
             {
@@ -4166,6 +4181,8 @@ namespace AntigravityDesktopClient
             string reqPath = isAccountMode ? "api/network/account-login" : "api/network/fetch-nodes";
             var requestPayload = new Dictionary<string, object>();
             requestPayload["customNodes"] = customSingleNodes;
+            requestPayload["channelLimit"] = channelLimit;
+            requestPayload["manualPorts"] = manualPorts;
             if (isAccountMode)
             {
                 requestPayload["apiBaseUrl"] = apiBase;
@@ -4350,7 +4367,24 @@ namespace AntigravityDesktopClient
                     Margin = new Thickness(0, 0, 8, 0),
                     Tag = i
                 };
-                cb.Checked += (s, e) => { hasCandidateSelection = true; selectedCandidateNodeIds.Add(nodeId); UpdateSelectedNodesCount(); UpdateCardBorder(nodeCard, true); };
+                cb.Checked += (s, e) =>
+                {
+                    int channelLimit;
+                    List<int> manualPorts;
+                    string channelError;
+                    int selectedCount = 0;
+                    foreach (var item in nodeCheckBoxes) if (item.IsChecked == true) selectedCount++;
+                    if (TryReadChannelSettings(out channelLimit, out manualPorts, out channelError) && selectedCount > channelLimit)
+                    {
+                        cb.IsChecked = false;
+                        ShowToast(string.Format("最多选择 {0} 个独立通道", channelLimit));
+                        return;
+                    }
+                    hasCandidateSelection = true;
+                    selectedCandidateNodeIds.Add(nodeId);
+                    UpdateSelectedNodesCount();
+                    UpdateCardBorder(nodeCard, true);
+                };
                 cb.Unchecked += (s, e) => { hasCandidateSelection = true; selectedCandidateNodeIds.Remove(nodeId); UpdateSelectedNodesCount(); UpdateCardBorder(nodeCard, false); };
                 nodeCheckBoxes.Add(cb);
                 Grid.SetColumn(cb, 0);
@@ -4369,17 +4403,14 @@ namespace AntigravityDesktopClient
                     recPill.Child = new TextBlock { Text = "⭐ 推荐", FontSize = 9.5, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(ColPrimaryDark) };
                     cardActions.Children.Add(recPill);
                 }
-                if (!isCustomIsp)
-                {
-                    Button pingOneButton = CreateButton("⚡", ColPrimaryLight, new SolidColorBrush(ColPrimaryDark), 12, true);
-                    pingOneButton.Width = 26;
-                    pingOneButton.Height = 22;
-                    pingOneButton.Padding = new Thickness(2, 0, 2, 0);
-                    pingOneButton.ToolTip = "测试此节点延迟";
-                    pingOneButton.Click += (s, e) => { e.Handled = true; PingSingleCandidateNode(n, nodeId, pingOneButton); };
-                    candidatePingButtons.Add(pingOneButton);
-                    cardActions.Children.Add(pingOneButton);
-                }
+                Button pingOneButton = CreateButton("⚡", ColPrimaryLight, new SolidColorBrush(ColPrimaryDark), 12, true);
+                pingOneButton.Width = 26;
+                pingOneButton.Height = 22;
+                pingOneButton.Padding = new Thickness(2, 0, 2, 0);
+                pingOneButton.ToolTip = isCustomIsp ? "测试住宅节点完整中转链路" : "测试此节点延迟";
+                pingOneButton.Click += (s, e) => { e.Handled = true; PingSingleCandidateNode(n, nodeId, pingOneButton); };
+                candidatePingButtons.Add(pingOneButton);
+                cardActions.Children.Add(pingOneButton);
                 Grid.SetColumn(cardActions, 2);
                 topL.Children.Add(cardActions);
                 cardSp.Children.Add(topL);
@@ -4418,7 +4449,7 @@ namespace AntigravityDesktopClient
                 System.Windows.Media.Color latCol;
                 if (latency > 0)
                 {
-                    latText = string.Format("节点测速 {0}ms", latency);
+                    latText = string.IsNullOrEmpty(latencyLabel) || latencyLabel == "尚未测速" ? string.Format("节点延迟 {0}ms", latency) : latencyLabel;
                     latCol = latency < 150 ? ColGreen : ColAmber;
                 }
                 else if (latency < 0)
@@ -4499,10 +4530,11 @@ namespace AntigravityDesktopClient
                         List<Dictionary<string, object>> batch = orderedNodes.GetRange(offset, Math.Min(5, orderedNodes.Count - offset));
                         var payload = new Dictionary<string, object>();
                         payload["scope"] = "candidates";
+                        payload["backend"] = currentNetworkBackend;
                         payload["nodes"] = batch;
                         try
                         {
-                            string res = SendApiPost("api/network/ping", jsonSerializer.Serialize(payload));
+                            string res = SendApiPost("api/network/ping", jsonSerializer.Serialize(payload), 40000);
                             var dict = jsonSerializer.Deserialize<Dictionary<string, object>>(res);
                             var summary = dict != null && dict.ContainsKey("summary") ? dict["summary"] as Dictionary<string, object> : null;
                             if (summary != null)
@@ -4545,7 +4577,7 @@ namespace AntigravityDesktopClient
                         }
                         else
                         {
-                            txtProxySyncStatus.Text = unavailable > 0 ? "⚠️ 西游云测速接口不可用，请确认西游云正在运行" : "⚠️ 全部节点测速超时";
+                            txtProxySyncStatus.Text = unavailable > 0 ? "⚠️ 内置 Mihomo 测速接口不可用，请重新应用独立通道" : "⚠️ 全部节点测速超时";
                             txtProxySyncStatus.Foreground = new SolidColorBrush(ColRed);
                         }
                     });
@@ -4594,15 +4626,17 @@ namespace AntigravityDesktopClient
                     JavaScriptSerializer workerSerializer = new JavaScriptSerializer();
                     var payload = new Dictionary<string, object>();
                     payload["scope"] = "candidates";
+                    payload["backend"] = currentNetworkBackend;
                     payload["nodes"] = new List<Dictionary<string, object>> { node };
-                    string responseText = SendApiPost("api/network/ping", workerSerializer.Serialize(payload));
+                    string responseText = SendApiPost("api/network/ping", workerSerializer.Serialize(payload), 40000);
                     var response = workerSerializer.Deserialize<Dictionary<string, object>>(responseText);
                     Dispatcher.Invoke((Action)delegate
                     {
                         ApplyCandidatePingBatch(response);
                         int latency = nodeLatencies.ContainsKey(nodeId) ? nodeLatencies[nodeId] : -1;
+                        string latencyLabel = nodeLatencyLabels.ContainsKey(nodeId) ? nodeLatencyLabels[nodeId] : string.Format("节点延迟 {0}ms", latency);
                         txtProxySyncStatus.Text = latency > 0
-                            ? string.Format("✓ {0} 节点测速 {1}ms", nodeName, latency)
+                            ? string.Format("✓ {0} {1}", nodeName, latencyLabel)
                             : string.Format("⚠️ {0} 节点测速超时", nodeName);
                         txtProxySyncStatus.Foreground = new SolidColorBrush(latency > 0 ? ColGreen : ColRed);
                     });
@@ -4667,7 +4701,7 @@ namespace AntigravityDesktopClient
             if (latency > 0)
             {
                 pill.Background = new SolidColorBrush(latency < 150 ? System.Windows.Media.Color.FromArgb(30, 34, 197, 94) : System.Windows.Media.Color.FromArgb(30, 245, 158, 11));
-                text.Text = string.Format("节点测速 {0}ms", latency);
+                text.Text = string.IsNullOrEmpty(label) || label == "尚未测速" ? string.Format("节点延迟 {0}ms", latency) : label;
                 text.Foreground = new SolidColorBrush(latency < 150 ? ColGreen : ColAmber);
             }
             else if (latency < 0)
@@ -4792,13 +4826,28 @@ namespace AntigravityDesktopClient
             }
             if (btnPreparePlan != null)
             {
-                btnPreparePlan.Content = string.Format("⚡ 一键应用独立通道（已选 {0} 个）", selectedCount);
+                string action = currentNetworkBackend == "embedded-mihomo"
+                    ? "⚡ 使用内置 Mihomo 应用独立通道"
+                    : "📋 生成西游云覆写脚本";
+                int channelLimit;
+                List<int> manualPorts;
+                string channelError;
+                string limitText = TryReadChannelSettings(out channelLimit, out manualPorts, out channelError) ? channelLimit.ToString() : "?";
+                btnPreparePlan.Content = string.Format("{0}（已选 {1} / 上限 {2}）", action, selectedCount, limitText);
             }
         }
 
         
         private void PrepareSelectedNodesPlan()
         {
+            int channelLimit;
+            List<int> manualPorts;
+            string channelError;
+            if (!TryReadChannelSettings(out channelLimit, out manualPorts, out channelError))
+            {
+                MessageBox.Show(channelError, "端口设置有误", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
             List<Dictionary<string, object>> selectedList = new List<Dictionary<string, object>>();
             for (int i = 0; i < nodeCheckBoxes.Count; i++)
             {
@@ -4813,18 +4862,28 @@ namespace AntigravityDesktopClient
                 MessageBox.Show("请至少勾选 1 个可用节点后再应用独立通道！", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
+            if (selectedList.Count > channelLimit)
+            {
+                MessageBox.Show(string.Format("当前独立通道上限为 {0}，请减少勾选节点或先调整通道数量。", channelLimit), "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
 
             int generation = Interlocked.Increment(ref hotApplyGeneration);
             isHotApplyRunning = true;
             string subUrl = txtProxySubUrl != null ? txtProxySubUrl.Text.Trim() : "";
-            txtProxySyncStatus.Text = string.Format("正在为 {0} 个节点生成西游云热应用脚本...", selectedList.Count);
+            txtProxySyncStatus.Text = currentNetworkBackend == "embedded-mihomo"
+                ? string.Format("正在为 {0} 个节点启动内置 Mihomo 并验证真实出口...", selectedList.Count)
+                : string.Format("正在为 {0} 个节点生成西游云热应用脚本...", selectedList.Count);
             txtProxySyncStatus.Foreground = new SolidColorBrush(ColPrimary);
             UpdateActivationStepButtons();
 
             var requestPayload = new Dictionary<string, object>();
             requestPayload["selectedNodes"] = selectedList;
+            requestPayload["backend"] = currentNetworkBackend;
             requestPayload["subscriptionUrl"] = subUrl;
             requestPayload["customNodes"] = customSingleNodes;
+            requestPayload["channelLimit"] = channelLimit;
+            requestPayload["manualPorts"] = manualPorts;
             string reqBody = jsonSerializer.Serialize(requestPayload);
 
             ThreadPool.QueueUserWorkItem((st) =>
@@ -4832,9 +4891,30 @@ namespace AntigravityDesktopClient
                 string scriptCode = "";
                 try
                 {
-                    string prepareText = SendApiPost("api/network/prepare-plan", reqBody, 30000);
+                    string prepareText = SendApiPost("api/network/prepare-plan", reqBody, 120000);
                     if (generation != hotApplyGeneration) return;
                     var prepareResult = jsonSerializer.Deserialize<Dictionary<string, object>>(prepareText);
+                    string resultBackend = prepareResult != null && prepareResult.ContainsKey("backend") ? prepareResult["backend"].ToString() : "xiyouyun";
+                    if (resultBackend == "embedded-mihomo")
+                    {
+                        var activePlan = prepareResult.ContainsKey("egressPlan") ? prepareResult["egressPlan"] as ArrayList : null;
+                        string activeMessage = prepareResult.ContainsKey("message") ? prepareResult["message"].ToString() : "内置 Mihomo 独立通道已生效";
+                        Dispatcher.Invoke((Action)delegate
+                        {
+                            if (generation != hotApplyGeneration) return;
+                            currentActivationState = "active";
+                            currentActiveEgressPlanList = activePlan;
+                            currentPendingEgressPlanList = null;
+                            currentEgressPlanList = activePlan;
+                            isHotApplyRunning = false;
+                            txtProxySyncStatus.Text = "✓ " + activeMessage;
+                            txtProxySyncStatus.Foreground = new SolidColorBrush(ColGreen);
+                            UpdateActivationStepButtons();
+                            RenderEgressPlanCards(activePlan);
+                            ShowToast("✓ 内置 Mihomo 独立通道已生效");
+                        });
+                        return;
+                    }
                     var pendingPlan = prepareResult != null && prepareResult.ContainsKey("pendingEgressPlan")
                         ? prepareResult["pendingEgressPlan"] as ArrayList
                         : null;
@@ -5257,6 +5337,24 @@ namespace AntigravityDesktopClient
                                 if (mode == "default") rbProxyModeDefault.IsChecked = true;
                                 else rbProxyModeIsolated.IsChecked = true;
 
+                                currentNetworkBackend = "embedded-mihomo";
+
+                                if (ns.ContainsKey("channelLimit") && txtChannelLimit != null)
+                                    txtChannelLimit.Text = ns["channelLimit"].ToString();
+                                var savedManualPorts = ns.ContainsKey("manualPorts") ? ns["manualPorts"] as ArrayList : null;
+                                if (txtManualPorts != null)
+                                {
+                                    List<string> portTexts = new List<string>();
+                                    if (savedManualPorts != null)
+                                    {
+                                        foreach (var port in savedManualPorts) portTexts.Add(port.ToString());
+                                    }
+                                    txtManualPorts.Text = string.Join(", ", portTexts.ToArray());
+                                    chkManualPorts.IsChecked = portTexts.Count > 0;
+                                    txtManualPorts.IsEnabled = portTexts.Count > 0;
+                                }
+                                UpdateChannelPortPreview();
+
                                 if (ns.ContainsKey("subscriptionUrl")) txtProxySubUrl.Text = ns["subscriptionUrl"].ToString();
 
                                 currentFetchedNodes.Clear();
@@ -5388,7 +5486,7 @@ namespace AntigravityDesktopClient
                 };
                 TextBlock tbEmp = new TextBlock
                 {
-                    Text = "尚未激活独立通道。请先解析节点，再按 ①生成 → ②退出西游云后写入 → ③重开后验证 操作。",
+                    Text = "尚未激活独立通道。勾选节点后可使用内置 Mihomo 一键应用。",
                     FontSize = 12,
                     Foreground = new SolidColorBrush(ColTextMuted),
                     HorizontalAlignment = HorizontalAlignment.Center
@@ -5421,7 +5519,7 @@ namespace AntigravityDesktopClient
                 string egressId = item.ContainsKey("id") ? item["id"].ToString() : port;
 
                 int lat = egressLatencies.ContainsKey(egressId) ? egressLatencies[egressId] : (egressLatencies.ContainsKey(port) ? egressLatencies[port] : 0);
-                string latencyLabel = egressLatencyLabels.ContainsKey(egressId) ? egressLatencyLabels[egressId] : (egressLatencyLabels.ContainsKey(port) ? egressLatencyLabels[port] : "通道全链路");
+                string latencyLabel = egressLatencyLabels.ContainsKey(egressId) ? egressLatencyLabels[egressId] : (egressLatencyLabels.ContainsKey(port) ? egressLatencyLabels[port] : (lat > 0 ? string.Format("通道全链路 {0}ms", lat) : "通道全链路"));
 
                 string itemState = item.ContainsKey("state") ? item["state"].ToString() : (currentActivationState == "active" ? "active" : "inactive");
                 bool isVerified = item.ContainsKey("verified") ? Convert.ToBoolean(item["verified"]) : (itemState == "active" || itemState == "active_geo_unknown");
@@ -5465,7 +5563,7 @@ namespace AntigravityDesktopClient
                         Padding = new Thickness(5, 1, 5, 1),
                         Margin = new Thickness(0, 0, 6, 0)
                     };
-                    latB.Child = new TextBlock { Text = lat > 0 ? string.Format("全链路 {0}ms", lat) : "全链路超时", FontSize = 9.5, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(lat > 0 ? (lat < 150 ? ColGreen : ColAmber) : ColRed) };
+                    latB.Child = new TextBlock { Text = lat > 0 ? latencyLabel : "通道全链路超时", FontSize = 9.5, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(lat > 0 ? (lat < 150 ? ColGreen : ColAmber) : ColRed) };
                     rightPills.Children.Add(latB);
                 }
 
@@ -5602,6 +5700,18 @@ namespace AntigravityDesktopClient
         {
             string targetMode = (rbProxyModeDefault != null && rbProxyModeDefault.IsChecked == true) ? "default" : "isolated";
             string subUrl = txtProxySubUrl != null ? txtProxySubUrl.Text.Trim() : "";
+            int channelLimit;
+            List<int> manualPorts;
+            string channelError;
+            if (!TryReadChannelSettings(out channelLimit, out manualPorts, out channelError))
+            {
+                if (txtProxySyncStatus != null)
+                {
+                    txtProxySyncStatus.Text = "⚠️ " + channelError;
+                    txtProxySyncStatus.Foreground = new SolidColorBrush(ColRed);
+                }
+                return;
+            }
             if (txtProxySyncStatus != null)
             {
                 txtProxySyncStatus.Text = "正在同步独立通道...";
@@ -5610,8 +5720,11 @@ namespace AntigravityDesktopClient
 
             var requestPayload = new Dictionary<string, object>();
             requestPayload["mode"] = targetMode;
+            requestPayload["backend"] = currentNetworkBackend;
             requestPayload["subscriptionUrl"] = subUrl;
             requestPayload["customNodes"] = customSingleNodes;
+            requestPayload["channelLimit"] = channelLimit;
+            requestPayload["manualPorts"] = manualPorts;
             string reqBody = jsonSerializer.Serialize(requestPayload);
 
             ThreadPool.QueueUserWorkItem((st) =>
@@ -5653,55 +5766,166 @@ namespace AntigravityDesktopClient
 
         private void ShowProxyNodeSelectorDialog()
         {
+            double dialogWidth = Math.Min(610, Math.Max(480, SystemParameters.WorkArea.Width - 32));
+            double dialogHeight = Math.Min(470, Math.Max(380, SystemParameters.WorkArea.Height - 32));
             Window dlg = new Window
             {
-                Title = "选择 Google 账号登录节点",
-                Width = 520,
-                Height = 390,
+                Title = "Google 账号安全登录",
+                Width = dialogWidth,
+                Height = dialogHeight,
                 WindowStartupLocation = WindowStartupLocation.CenterOwner,
                 Owner = this,
                 ResizeMode = ResizeMode.NoResize,
-                Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(20, 23, 28)),
+                Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(11, 18, 32)),
                 Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(243, 244, 246)),
-                WindowStyle = WindowStyle.ToolWindow,
+                WindowStyle = WindowStyle.None,
+                AllowsTransparency = false,
+                ShowInTaskbar = false,
+                UseLayoutRounding = true,
+                SnapsToDevicePixels = true,
+                FontFamily = new System.Windows.Media.FontFamily("Microsoft YaHei UI"),
+                FontSize = 12,
             };
+            TextOptions.SetTextRenderingMode(dlg, TextRenderingMode.ClearType);
+            TextOptions.SetTextFormattingMode(dlg, TextFormattingMode.Display);
+            TextOptions.SetTextHintingMode(dlg, TextHintingMode.Fixed);
+            RenderOptions.SetClearTypeHint(dlg, ClearTypeHint.Enabled);
+            dlg.SourceInitialized += (s, e) => EnableRoundedWindow(dlg);
 
-            StackPanel sp = new StackPanel { Margin = new Thickness(24) };
+            Grid root = new Grid { UseLayoutRounding = true, SnapsToDevicePixels = true };
+            TextOptions.SetTextRenderingMode(root, TextRenderingMode.ClearType);
+            TextOptions.SetTextFormattingMode(root, TextFormattingMode.Display);
+            TextOptions.SetTextHintingMode(root, TextHintingMode.Fixed);
+            RenderOptions.SetClearTypeHint(root, ClearTypeHint.Enabled);
+            Border glassShell = new Border
+            {
+                CornerRadius = new CornerRadius(18),
+                BorderThickness = new Thickness(1),
+                BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromArgb(90, 255, 255, 255)),
+                Background = new System.Windows.Media.LinearGradientBrush(
+                    System.Windows.Media.Color.FromRgb(24, 35, 55),
+                    System.Windows.Media.Color.FromRgb(11, 18, 32),
+                    125)
+            };
+            root.Children.Add(glassShell);
+
+            Grid glassContent = new Grid { ClipToBounds = true };
+            glassContent.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            glassContent.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            glassShell.Child = glassContent;
+
+            System.Windows.Shapes.Ellipse glowTop = new System.Windows.Shapes.Ellipse
+            {
+                Width = 240,
+                Height = 180,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, -100, -50, 0),
+                Fill = new SolidColorBrush(System.Windows.Media.Color.FromArgb(75, 37, 99, 235)),
+                Effect = new BlurEffect { Radius = 42 },
+                IsHitTestVisible = false
+            };
+            Grid.SetRowSpan(glowTop, 2);
+            glassContent.Children.Add(glowTop);
+
+            Grid titleBar = new Grid { Height = 52, Margin = new Thickness(18, 6, 12, 0), Cursor = Cursors.Arrow };
+            titleBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            titleBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            titleBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            Border titleIcon = new Border
+            {
+                Width = 30,
+                Height = 30,
+                CornerRadius = new CornerRadius(10),
+                Background = new SolidColorBrush(System.Windows.Media.Color.FromArgb(45, 255, 255, 255)),
+                BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromArgb(65, 255, 255, 255)),
+                BorderThickness = new Thickness(1),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock { Text = "G", FontSize = 15, FontWeight = FontWeights.Bold, Foreground = System.Windows.Media.Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }
+            };
+            Grid.SetColumn(titleIcon, 0);
+            titleBar.Children.Add(titleIcon);
+
+            TextBlock windowTitle = new TextBlock
+            {
+                Text = "Google 账号安全登录",
+                FontSize = 12.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(System.Windows.Media.Color.FromArgb(225, 255, 255, 255)),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(10, 0, 0, 0)
+            };
+            Grid.SetColumn(windowTitle, 1);
+            titleBar.Children.Add(windowTitle);
+
+            Button btnClose = CreateButton("×", System.Windows.Media.Color.FromArgb(20, 255, 255, 255), System.Windows.Media.Brushes.White, 18);
+            btnClose.Width = 34;
+            btnClose.Height = 32;
+            btnClose.Padding = new Thickness(0);
+            btnClose.ToolTip = "关闭";
+            btnClose.Click += (s, e) => dlg.Close();
+            Grid.SetColumn(btnClose, 2);
+            titleBar.Children.Add(btnClose);
+            titleBar.MouseLeftButtonDown += (s, e) => { if (e.ButtonState == MouseButtonState.Pressed) dlg.DragMove(); };
+            Grid.SetRow(titleBar, 0);
+            glassContent.Children.Add(titleBar);
+
+            Border innerGlass = new Border
+            {
+                Margin = new Thickness(18, 0, 18, 18),
+                Padding = new Thickness(24, 20, 24, 22),
+                CornerRadius = new CornerRadius(18),
+                Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(40, 51, 70)),
+                BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromArgb(48, 255, 255, 255)),
+                BorderThickness = new Thickness(1)
+            };
+            RenderOptions.SetClearTypeHint(innerGlass, ClearTypeHint.Enabled);
+            Grid.SetRow(innerGlass, 1);
+            glassContent.Children.Add(innerGlass);
+
+            StackPanel sp = new StackPanel();
+            innerGlass.Child = sp;
 
             TextBlock tbTitle = new TextBlock
             {
-                Text = "➕ 登录 Google 账号（选择专属节点）",
-                FontSize = 16,
+                Text = "登录 Google 账号",
+                FontSize = 20,
                 FontWeight = FontWeights.Bold,
                 Foreground = System.Windows.Media.Brushes.White,
-                Margin = new Thickness(0, 0, 0, 8)
+                Margin = new Thickness(0, 0, 0, 6)
             };
             sp.Children.Add(tbTitle);
 
             TextBlock tbDesc = new TextBlock
             {
-                Text = "为当前登录会话分配专属节点。网桥将通过独立隔离浏览器启动登录，并为你展示真实出口 IP 确认页。",
+                Text = "先锁定独立出口，再打开隔离浏览器。登录凭据不会经过 Bridge。",
                 FontSize = 12,
-                Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(156, 163, 175)),
+                Foreground = new SolidColorBrush(System.Windows.Media.Color.FromArgb(175, 226, 232, 240)),
                 TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 16)
+                Margin = new Thickness(0, 0, 0, 18)
             };
             sp.Children.Add(tbDesc);
 
             TextBlock lblSelect = new TextBlock
             {
-                Text = "选择代理节点 / 出口 (来自西游云订阅):",
-                FontSize = 12,
+                Text = "独立出口",
+                FontSize = 11.5,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(209, 213, 219)),
-                Margin = new Thickness(0, 0, 0, 6)
+                Foreground = new SolidColorBrush(System.Windows.Media.Color.FromArgb(205, 226, 232, 240)),
+                Margin = new Thickness(2, 0, 0, 7)
             };
             sp.Children.Add(lblSelect);
 
             ComboBox cbNodes = new ComboBox
             {
-                Height = 36,
+                Height = 42,
                 FontSize = 12.5,
+                Padding = new Thickness(10, 4, 10, 4),
+                Background = new SolidColorBrush(System.Windows.Media.Color.FromArgb(225, 248, 250, 252)),
+                Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(15, 23, 42)),
+                BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromArgb(90, 147, 197, 253)),
+                BorderThickness = new Thickness(1),
                 Margin = new Thickness(0, 0, 0, 16)
             };
 
@@ -5730,7 +5954,7 @@ namespace AntigravityDesktopClient
             bool isReadyForOAuth = cbNodes.Items.Count > 0;
             if (!isReadyForOAuth)
             {
-                cbNodes.Items.Add("没有已验证的独立出口，请先完成西游云三步激活");
+                cbNodes.Items.Add("没有已验证的独立出口，请先在代理配置页应用通道");
                 cbNodes.IsEnabled = false;
             }
 
@@ -5739,20 +5963,24 @@ namespace AntigravityDesktopClient
 
             Border tipCard = new Border
             {
-                Background = new SolidColorBrush(System.Windows.Media.Color.FromArgb(20, 255, 255, 255)),
-                BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromArgb(40, 255, 255, 255)),
+                Background = new System.Windows.Media.LinearGradientBrush(
+                    System.Windows.Media.Color.FromArgb(35, 59, 130, 246),
+                    System.Windows.Media.Color.FromArgb(22, 45, 212, 191),
+                    0),
+                BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromArgb(65, 125, 211, 252)),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(12),
-                Margin = new Thickness(0, 0, 0, 20)
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(14, 11, 14, 11),
+                Margin = new Thickness(0, 0, 0, 18)
             };
             TextBlock tbTip = new TextBlock
             {
                 Text = isReadyForOAuth
-                    ? "💡 启动后浏览器将自动打开两个标签页：\nTab 1 访问 ip.sb 秒开验证当前真实出口 IP；\nTab 2 访问 Google 登录页。肉眼确认 IP 安全后再输入密码！"
-                    : "⚠ 当前没有已验证的西游云独立端口。为防止账号误走默认节点，本次登录已被禁用。",
+                    ? "安全确认\n① 先在 ip.sb 确认真实出口 IP\n② 确认地区正确后，再进入 Google 登录页"
+                    : "⚠ 当前没有已验证的独立端口。为防止账号误走默认节点，本次登录已被禁用。",
                 FontSize = 11.5,
-                Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(156, 163, 175)),
+                LineHeight = 19,
+                Foreground = new SolidColorBrush(System.Windows.Media.Color.FromArgb(220, 240, 249, 255)),
                 TextWrapping = TextWrapping.Wrap
             };
             tipCard.Child = tbTip;
@@ -5764,14 +5992,16 @@ namespace AntigravityDesktopClient
                 HorizontalAlignment = HorizontalAlignment.Right
             };
 
-            Button btnCancel = CreateButton("取消", ColCardMuted, new SolidColorBrush(ColTextMain), 12);
-            btnCancel.Padding = new Thickness(16, 6, 16, 6);
+            Button btnCancel = CreateButton("取消", System.Windows.Media.Color.FromArgb(30, 255, 255, 255), new SolidColorBrush(System.Windows.Media.Color.FromRgb(226, 232, 240)), 12);
+            btnCancel.Padding = new Thickness(18, 8, 18, 8);
             btnCancel.Margin = new Thickness(0, 0, 10, 0);
+            btnCancel.BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromArgb(45, 255, 255, 255));
+            btnCancel.BorderThickness = new Thickness(1);
             btnCancel.Click += (s, e) => dlg.Close();
             btnRow.Children.Add(btnCancel);
 
-            Button btnConfirm = CreateButton("🚀 启动安全隔离浏览器登录", ColPrimary, System.Windows.Media.Brushes.White, 12, true);
-            btnConfirm.Padding = new Thickness(18, 6, 18, 6);
+            Button btnConfirm = CreateButton("继续安全登录  →", ColPrimary, System.Windows.Media.Brushes.White, 12, true);
+            btnConfirm.Padding = new Thickness(20, 8, 20, 8);
             btnConfirm.IsEnabled = isReadyForOAuth;
             btnConfirm.Click += (s, e) =>
             {
@@ -5785,7 +6015,7 @@ namespace AntigravityDesktopClient
             btnRow.Children.Add(btnConfirm);
 
             sp.Children.Add(btnRow);
-            dlg.Content = sp;
+            dlg.Content = root;
             dlg.ShowDialog();
         }
 
@@ -5866,17 +6096,9 @@ namespace AntigravityDesktopClient
 
         private void RefreshQuota()
         {
-            if (btnRefreshQuota != null)
-            {
-                btnRefreshQuota.IsEnabled = false;
-                btnRefreshQuota.Content = "🔄 刷新中...";
-            }
-
-            if (panelAccounts != null)
-            {
-                var fadeOut = new System.Windows.Media.Animation.DoubleAnimation(1.0, 0.4, TimeSpan.FromMilliseconds(200));
-                panelAccounts.BeginAnimation(UIElement.OpacityProperty, fadeOut);
-            }
+            if (isQuotaRefreshing) return;
+            isQuotaRefreshing = true;
+            SetQuotaRefreshState(true);
 
             ThreadPool.QueueUserWorkItem((state) =>
             {
@@ -5886,16 +6108,7 @@ namespace AntigravityDesktopClient
                     Dispatcher.Invoke((Action)delegate
                     {
                         FetchDashboardData();
-                        if (panelAccounts != null)
-                        {
-                            var fadeIn = new System.Windows.Media.Animation.DoubleAnimation(0.4, 1.0, TimeSpan.FromMilliseconds(300));
-                            panelAccounts.BeginAnimation(UIElement.OpacityProperty, fadeIn);
-                        }
-                        if (btnRefreshQuota != null)
-                        {
-                            btnRefreshQuota.IsEnabled = true;
-                            btnRefreshQuota.Content = "刷新额度";
-                        }
+                        SetQuotaRefreshState(false);
                         ShowToast("✓ 账号额度已成功刷新同步");
                     });
                 }
@@ -5903,20 +6116,25 @@ namespace AntigravityDesktopClient
                 {
                     Dispatcher.Invoke((Action)delegate
                     {
-                        if (panelAccounts != null)
-                        {
-                            var fadeIn = new System.Windows.Media.Animation.DoubleAnimation(0.4, 1.0, TimeSpan.FromMilliseconds(200));
-                            panelAccounts.BeginAnimation(UIElement.OpacityProperty, fadeIn);
-                        }
-                        if (btnRefreshQuota != null)
-                        {
-                            btnRefreshQuota.IsEnabled = true;
-                            btnRefreshQuota.Content = "刷新额度";
-                        }
+                        SetQuotaRefreshState(false);
                         ShowToast("⚠️ 刷新额度失败: " + ex.Message);
                     });
                 }
             });
+        }
+
+        private void SetQuotaRefreshState(bool refreshing)
+        {
+            isQuotaRefreshing = refreshing;
+            if (btnRefreshQuota != null)
+            {
+                btnRefreshQuota.IsEnabled = !refreshing;
+                btnRefreshQuota.Content = refreshing ? "🔄 刷新中..." : "刷新额度";
+            }
+            if (floatingHud != null)
+            {
+                floatingHud.SetRefreshing(refreshing);
+            }
         }
 
         private const int SW_RESTORE = 9;
@@ -5988,6 +6206,20 @@ namespace AntigravityDesktopClient
 
         [DllImport("user32.dll")]
         private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+
+        private static void EnableRoundedWindow(Window window)
+        {
+            try
+            {
+                IntPtr hwnd = new WindowInteropHelper(window).Handle;
+                int roundPreference = 2;
+                DwmSetWindowAttribute(hwnd, 33, ref roundPreference, sizeof(int));
+            }
+            catch { }
+        }
 
         private static readonly uint WM_SHOWME = RegisterWindowMessage("ANTIGRAVITY_CODEX_BRIDGE_ACTIVATE_WINDOW");
         private static Mutex singleInstanceMutex = null;

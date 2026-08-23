@@ -2,6 +2,7 @@ import fsSync from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
+import YAML from "yaml";
 
 /**
  * 国家国旗与地区名称识别（精准匹配地区与排除受限地区）
@@ -76,7 +77,7 @@ export function scanLocalClashProfiles() {
       try {
         const files = fsSync.readdirSync(d);
         for (const f of files) {
-          if (f.endsWith(".yaml")) {
+          if (/\.(?:ya?ml|plain)$/i.test(f)) {
             try {
               const content = fsSync.readFileSync(path.join(d, f), "utf8");
               const parsed = parseSubscriptionContent(content);
@@ -108,6 +109,7 @@ export function findLocalRawProfileContent() {
   ];
 
   let bestContent = "";
+  let bestNodeCount = 0;
   for (const d of dirs) {
     if (fsSync.existsSync(d)) {
       try {
@@ -116,8 +118,10 @@ export function findLocalRawProfileContent() {
           if (f.endsWith(".yaml") || f.endsWith(".yml") || f.endsWith(".plain")) {
             try {
               const content = fsSync.readFileSync(path.join(d, f), "utf8");
-              if (content.includes("proxies:") && content.length > bestContent.length) {
-                bestContent = content;
+              const document = parseSubscriptionDocument(content);
+              if (document.nodes.length > bestNodeCount) {
+                bestContent = document.sourceText;
+                bestNodeCount = document.nodes.length;
               }
             } catch {}
           }
@@ -170,8 +174,9 @@ export function parseSingleCustomNode(rawText, customName = "") {
   if (/^[a-zA-Z0-9_-]+:\/\//.test(text)) {
     try {
       const url = new URL(text);
-      const protocol = url.protocol.replace(":", "").toLowerCase();
-      const server = url.hostname;
+      const rawProtocol = url.protocol.replace(":", "").toLowerCase();
+      const protocol = rawProtocol === "socks" ? "socks5" : rawProtocol;
+      const server = cleanHost(url.hostname);
       const port = parseInt(url.port, 10) || (protocol === "http" ? 80 : 1080);
       const username = decodeURIComponent(url.username || "");
       const password = decodeURIComponent(url.password || "");
@@ -303,164 +308,318 @@ export function isValidWorkingNode(name) {
   return !invalidKeywords.some((k) => lower.includes(k));
 }
 
-/**
- * 从 YAML 文本中解析 Clash proxies 列表 (支持标准多行缩进 YAML 以及单行 JSON 风格 YAML)
- */
-export function parseClashYamlProxies(yamlContent) {
-  const nodes = [];
-  if (!yamlContent) return nodes;
+const URI_PROTOCOLS = new Set(["ss", "trojan", "vmess", "vless", "anytls", "tuic", "hysteria2", "hy2", "socks", "socks5"]);
 
-  // 1. 尝试基于 '  - ' 分割 proxies 块进行健壮的多行解析
-  const lines = yamlContent.split(/\r?\n/);
-  let inProxies = false;
-  let currentBlock = null;
+function stripBom(value) {
+  return String(value || "").replace(/^\uFEFF/, "").trim();
+}
 
-  const flushBlock = (blk) => {
-    if (!blk) return;
-    let name = "";
-    const quotedName = blk.match(/name:\s*['"]([^'"]+)['"]/i);
-    if (quotedName) {
-      name = quotedName[1].trim();
-    } else {
-      const unquotedName = blk.match(/name:\s*([^,'"\r\n{}]+)/i);
-      if (unquotedName) name = unquotedName[1].trim();
-    }
+function decodeText(value) {
+  try { return decodeURIComponent(String(value || "")); } catch { return String(value || ""); }
+}
 
-    const typeMatch = blk.match(/type:\s*['"]?([^,'"\r\n\s{}]+)['"]?/i);
-    const serverMatch = blk.match(/server:\s*['"]?([^,'"\r\n\s{}]+)['"]?/i);
-    const portMatch = blk.match(/port:\s*['"]?(\d+)['"]?/i);
+function decodeBase64(value) {
+  const compact = String(value || "").replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+  if (!compact || !/^[A-Za-z0-9+/]*={0,2}$/.test(compact)) return "";
+  const padded = compact + "=".repeat((4 - compact.length % 4) % 4);
+  try { return Buffer.from(padded, "base64").toString("utf8").replace(/^\uFEFF/, ""); } catch { return ""; }
+}
 
-    if (name) {
-      const protocol = (typeMatch ? typeMatch[1].trim() : "HTTP").toUpperCase();
-      const server = serverMatch ? serverMatch[1].trim() : "";
-      const port = portMatch ? parseInt(portMatch[1].trim(), 10) : 443;
+function booleanParam(value) {
+  return /^(?:1|true|yes|on)$/i.test(String(value || ""));
+}
 
-      if (isValidWorkingNode(name) && !nodes.some((n) => n.name === name)) {
-        const country = identifyCountry(name);
-        nodes.push({
-          id: `node-${nodes.length + 1}`,
-          name,
-          protocol,
-          server,
-          port,
-          country: country.flag,
-          region: country.region,
-          isSupported: country.isSupported,
-          note: country.note || "",
-        });
-      }
-    }
+function cleanHost(value) {
+  return String(value || "").replace(/^\[|\]$/g, "");
+}
+
+function proxyNameFromUrl(url, fallback) {
+  return decodeText(String(url.hash || "").replace(/^#/, "")) || fallback;
+}
+
+function applyTransport(proxy, url, { tlsDefault = false, sniField = "servername" } = {}) {
+  const params = url.searchParams;
+  const security = String(params.get("security") || "").toLowerCase();
+  if (tlsDefault || security === "tls" || security === "reality" || booleanParam(params.get("tls"))) proxy.tls = true;
+  const sni = params.get("sni") || params.get("servername") || params.get("peer");
+  if (sni) proxy[sniField] = sni;
+  if (booleanParam(params.get("allowInsecure") || params.get("insecure") || params.get("skip-cert-verify"))) proxy["skip-cert-verify"] = true;
+  const fingerprint = params.get("fp") || params.get("client-fingerprint");
+  if (fingerprint) proxy["client-fingerprint"] = fingerprint;
+  const alpn = params.get("alpn");
+  if (alpn) proxy.alpn = alpn.split(",").map((item) => item.trim()).filter(Boolean);
+
+  const network = String(params.get("type") || params.get("network") || "").toLowerCase();
+  if (network && network !== "tcp") proxy.network = network;
+  if (network === "ws") {
+    const ws = {};
+    if (params.get("path")) ws.path = params.get("path");
+    const host = params.get("host");
+    if (host) ws.headers = { Host: host };
+    if (Object.keys(ws).length) proxy["ws-opts"] = ws;
+  } else if (network === "grpc") {
+    const serviceName = params.get("serviceName") || params.get("service-name") || params.get("path");
+    if (serviceName) proxy["grpc-opts"] = { "grpc-service-name": serviceName };
+  }
+
+  if (security === "reality") {
+    const publicKey = params.get("pbk") || params.get("public-key");
+    const shortId = params.get("sid") || params.get("short-id");
+    proxy.tls = true;
+    proxy["reality-opts"] = {
+      ...(publicKey ? { "public-key": publicKey } : {}),
+      ...(shortId ? { "short-id": shortId } : {}),
+    };
+  }
+  return proxy;
+}
+
+function parseServerPort(authority, defaultPort = 443) {
+  try {
+    const url = new URL(`scheme://user@${authority}`);
+    return { server: cleanHost(url.hostname), port: Number(url.port) || defaultPort };
+  } catch {
+    return null;
+  }
+}
+
+function parseShadowsocksUri(line) {
+  const raw = String(line).slice(5);
+  const hashAt = raw.indexOf("#");
+  const name = hashAt >= 0 ? decodeText(raw.slice(hashAt + 1)) : "Shadowsocks 节点";
+  const beforeHash = hashAt >= 0 ? raw.slice(0, hashAt) : raw;
+  const queryAt = beforeHash.indexOf("?");
+  const main = queryAt >= 0 ? beforeHash.slice(0, queryAt) : beforeHash;
+  const query = new URLSearchParams(queryAt >= 0 ? beforeHash.slice(queryAt + 1) : "");
+  let userInfo = "";
+  let authority = "";
+  const at = main.lastIndexOf("@");
+  if (at >= 0) {
+    userInfo = main.slice(0, at);
+    authority = main.slice(at + 1);
+    if (!userInfo.includes(":")) userInfo = decodeBase64(userInfo);
+  } else {
+    const decoded = decodeBase64(main);
+    const decodedAt = decoded.lastIndexOf("@");
+    if (decodedAt < 0) return null;
+    userInfo = decoded.slice(0, decodedAt);
+    authority = decoded.slice(decodedAt + 1);
+  }
+  userInfo = decodeText(userInfo);
+  const separator = userInfo.indexOf(":");
+  const endpoint = parseServerPort(authority);
+  if (separator <= 0 || !endpoint) return null;
+  const proxy = {
+    name,
+    type: "ss",
+    server: endpoint.server,
+    port: endpoint.port,
+    cipher: userInfo.slice(0, separator),
+    password: userInfo.slice(separator + 1),
+    udp: true,
+  };
+  const pluginText = query.get("plugin");
+  if (pluginText) {
+    const [plugin, ...options] = pluginText.split(";");
+    proxy.plugin = plugin;
+    proxy["plugin-opts"] = Object.fromEntries(options.map((item) => {
+      const equalAt = item.indexOf("=");
+      return equalAt >= 0 ? [item.slice(0, equalAt), item.slice(equalAt + 1)] : [item, true];
+    }));
+  }
+  return proxy;
+}
+
+function parseVmessUri(line) {
+  const jsonText = decodeBase64(String(line).slice(8));
+  if (!jsonText) return null;
+  const value = JSON.parse(jsonText);
+  const proxy = {
+    name: String(value.ps || value.add || "VMess 节点"),
+    type: "vmess",
+    server: cleanHost(value.add),
+    port: Number(value.port) || 443,
+    uuid: String(value.id || ""),
+    alterId: Number(value.aid) || 0,
+    cipher: String(value.scy || "auto"),
+    udp: true,
+  };
+  const params = new URLSearchParams();
+  if (value.tls) params.set("security", value.tls);
+  if (value.sni) params.set("sni", value.sni);
+  if (value.net) params.set("type", value.net);
+  if (value.path) params.set("path", value.path);
+  if (value.host) params.set("host", value.host);
+  applyTransport(proxy, new URL(`scheme://host/?${params}`));
+  return proxy;
+}
+
+function parseProxyUri(line) {
+  const scheme = String(line).match(/^([a-zA-Z0-9_-]+):\/\//)?.[1]?.toLowerCase();
+  if (!URI_PROTOCOLS.has(scheme)) return null;
+  if (scheme === "ss") return parseShadowsocksUri(line);
+  if (scheme === "vmess") return parseVmessUri(line);
+
+  const url = new URL(line);
+  const server = cleanHost(url.hostname);
+  const port = Number(url.port) || 443;
+  const username = decodeText(url.username);
+  const password = decodeText(url.password);
+  const normalizedType = scheme === "hy2" ? "hysteria2" : (scheme === "socks" ? "socks5" : scheme);
+  const proxy = {
+    name: proxyNameFromUrl(url, `${normalizedType.toUpperCase()} 节点`),
+    type: normalizedType,
+    server,
+    port,
+    udp: true,
   };
 
-  for (let i = 0; i < lines.length; i++) {
-    const rawLine = lines[i];
-    const trimmed = rawLine.trim();
-
-    if (/^proxies\s*:/i.test(trimmed)) {
-      inProxies = true;
-      continue;
-    }
-
-    if (inProxies) {
-      // 如果遇到顶级的其他 key (如 proxy-groups:, rules: 等)，退出 proxies 解析
-      if (/^[a-zA-Z0-9_-]+\s*:/i.test(trimmed) && !trimmed.startsWith("-") && !rawLine.startsWith(" ") && !rawLine.startsWith("\t")) {
-        inProxies = false;
-        if (currentBlock) { flushBlock(currentBlock); currentBlock = null; }
-        continue;
-      }
-
-      if (trimmed.startsWith("-")) {
-        if (currentBlock) {
-          flushBlock(currentBlock);
-        }
-        currentBlock = trimmed.substring(1).trim();
-      } else if (currentBlock) {
-        currentBlock += "\n" + trimmed;
-      }
-    }
+  if (normalizedType === "vless") {
+    proxy.uuid = username;
+    const flow = url.searchParams.get("flow");
+    const encryption = url.searchParams.get("encryption");
+    if (flow) proxy.flow = flow;
+    if (encryption) proxy.encryption = encryption;
+    applyTransport(proxy, url, { sniField: "servername" });
+  } else if (normalizedType === "trojan") {
+    proxy.password = password || username;
+    applyTransport(proxy, url, { tlsDefault: true, sniField: "sni" });
+  } else if (normalizedType === "hysteria2") {
+    proxy.password = password || username;
+    const obfs = url.searchParams.get("obfs");
+    const obfsPassword = url.searchParams.get("obfs-password") || url.searchParams.get("obfsParam");
+    if (obfs) proxy.obfs = obfs;
+    if (obfsPassword) proxy["obfs-password"] = obfsPassword;
+    applyTransport(proxy, url, { tlsDefault: true, sniField: "sni" });
+  } else if (normalizedType === "tuic") {
+    proxy.uuid = username;
+    proxy.password = password;
+    const congestion = url.searchParams.get("congestion_control") || url.searchParams.get("congestion-controller");
+    const relayMode = url.searchParams.get("udp_relay_mode") || url.searchParams.get("udp-relay-mode");
+    if (congestion) proxy["congestion-controller"] = congestion;
+    if (relayMode) proxy["udp-relay-mode"] = relayMode;
+    applyTransport(proxy, url, { tlsDefault: true, sniField: "sni" });
+  } else if (normalizedType === "anytls") {
+    proxy.password = password || username;
+    applyTransport(proxy, url, { tlsDefault: true, sniField: "sni" });
+  } else {
+    proxy.username = username;
+    proxy.password = password;
   }
-  if (currentBlock) {
-    flushBlock(currentBlock);
-  }
-
-  // 2. 如果多行解析未抓取到（例如没有 proxies: 顶层标签），使用正则全局扫捕
-  if (nodes.length === 0) {
-    const matches = [...yamlContent.matchAll(/name:\s*['"]?([^,'"\n]+)['"]?/gm)];
-    for (const m of matches) {
-      const name = m[1].trim();
-      if (isValidWorkingNode(name) && !nodes.some((n) => n.name === name)) {
-        const country = identifyCountry(name);
-        nodes.push({
-          id: `node-${nodes.length + 1}`,
-          name,
-          protocol: "ANYTLS",
-          country: country.flag,
-          region: country.region,
-          isSupported: country.isSupported,
-          note: country.note || "",
-        });
-      }
-    }
-  }
-
-  return nodes;
+  return proxy;
 }
 
-/**
- * 从 Base64 订阅文本中解析节点 (支持 vmess://, vless://, trojan://, ss://, hysteria2://, tuic://)
- */
-export function parseBase64Subscription(rawText) {
-  const nodes = [];
-  try {
-    let decoded = "";
+function normalizeProxyList(rawProxies) {
+  const proxies = [];
+  const usedNames = new Set();
+  const counts = new Map();
+  for (const raw of rawProxies || []) {
+    if (!raw || typeof raw !== "object") continue;
+    const proxy = { ...raw };
+    const baseName = String(proxy.name || "").trim();
+    const type = String(proxy.type || "").toLowerCase();
+    const server = cleanHost(proxy.server);
+    const port = Number(proxy.port);
+    if (!baseName || !type || !server || !Number.isInteger(port) || port < 1 || port > 65535 || !isValidWorkingNode(baseName)) continue;
+    let ordinal = (counts.get(baseName) || 0) + 1;
+    counts.set(baseName, ordinal);
+    let name = ordinal === 1 ? baseName : `${baseName} (${ordinal})`;
+    while (usedNames.has(name)) {
+      ordinal += 1;
+      counts.set(baseName, ordinal);
+      name = `${baseName} (${ordinal})`;
+    }
+    usedNames.add(name);
+    proxies.push({ ...proxy, name, type, server, port });
+  }
+  return proxies;
+}
+
+function nodeMetadata(proxy) {
+  const country = identifyCountry(proxy.name);
+  const fingerprint = crypto.createHash("sha256")
+    .update(`${proxy.type}\u0000${proxy.server}\u0000${proxy.port}\u0000${proxy.name}`)
+    .digest("hex").slice(0, 16);
+  return {
+    id: `node-${fingerprint}`,
+    name: proxy.name,
+    type: proxy.type,
+    protocol: proxy.type.toUpperCase(),
+    server: proxy.server,
+    port: proxy.port,
+    country: country.flag,
+    region: country.region,
+    isSupported: country.isSupported,
+    note: country.note || "",
+  };
+}
+
+function createSubscriptionDocument(proxies, format) {
+  const normalized = normalizeProxyList(proxies);
+  if (normalized.length === 0) throw new Error("订阅响应中没有可用节点，可能已过期或只返回了套餐信息");
+  return {
+    format,
+    nodes: normalized.map(nodeMetadata),
+    proxies: normalized,
+    sourceText: YAML.stringify({ proxies: normalized }, { lineWidth: 0 }),
+  };
+}
+
+function parseUriProxyList(content) {
+  let decoded = stripBom(content);
+  if (!decoded.includes("://")) {
+    const candidate = decodeBase64(decoded);
+    if (candidate && candidate.includes("://")) decoded = candidate;
+  }
+  const proxies = [];
+  for (const line of decoded.split(/\r?\n/).map((item) => item.trim()).filter(Boolean)) {
     try {
-      decoded = Buffer.from(rawText.trim(), "base64").toString("utf8");
-    } catch {
-      decoded = rawText;
-    }
-
-    const lines = decoded.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    for (const line of lines) {
-      try {
-        if (line.startsWith("vmess://")) {
-          const jsonStr = Buffer.from(line.slice(8), "base64").toString("utf8");
-          const v = JSON.parse(jsonStr);
-          const name = v.ps || v.add || "VMess节点";
-          const server = v.add || "";
-          const port = parseInt(v.port, 10) || 443;
-          if (isValidWorkingNode(name) && !nodes.some((n) => n.name === name)) {
-            const country = identifyCountry(name);
-            nodes.push({ id: `node-${nodes.length + 1}`, name, protocol: "VMESS", server, port, country: country.flag, region: country.region, isSupported: country.isSupported });
-          }
-        } else if (line.startsWith("vless://") || line.startsWith("trojan://") || line.startsWith("ss://") || line.startsWith("hysteria2://") || line.startsWith("hy2://") || line.startsWith("tuic://")) {
-          const url = new URL(line);
-          const name = decodeURIComponent(url.hash?.replace(/^#/, "") || url.hostname || "专线节点");
-          const protocol = line.split("://")[0].toUpperCase();
-          const server = url.hostname || "";
-          const port = parseInt(url.port, 10) || 443;
-          if (isValidWorkingNode(name) && !nodes.some((n) => n.name === name)) {
-            const country = identifyCountry(name);
-            nodes.push({ id: `node-${nodes.length + 1}`, name, protocol, server, port, country: country.flag, region: country.region, isSupported: country.isSupported });
-          }
-        }
-      } catch {}
-    }
-  } catch {}
-  return nodes;
+      const proxy = parseProxyUri(line);
+      if (proxy) proxies.push(proxy);
+    } catch {}
+  }
+  return proxies;
 }
 
-/**
- * 从订阅 URL 拉取并自动识别解析节点
- */
-export function parseSubscriptionContent(content) {
-  if (!content) return [];
-  // 先尝试作为 Clash YAML 解析
-  if (content.includes("proxies:") || content.includes("name:") || content.includes("server:")) {
-    const yamlNodes = parseClashYamlProxies(content);
-    if (yamlNodes.length > 0) return yamlNodes;
+export function parseSubscriptionDocument(content) {
+  const text = stripBom(content);
+  if (!text) throw new Error("订阅响应为空");
+  if (/^\s*<(?:!doctype\s+html|html|head|body)\b/i.test(text) || /<form\b[^>]*(?:login|signin)/i.test(text)) {
+    throw new Error("订阅地址返回了登录网页，而不是节点配置，请检查订阅是否过期或需要重新登录");
   }
-  // 再尝试作为 Base64 订阅解析
-  return parseBase64Subscription(content);
+
+  let yamlValue = null;
+  try { yamlValue = YAML.parse(text); } catch {}
+  if (yamlValue && typeof yamlValue === "object" && !Array.isArray(yamlValue)) {
+    if (Array.isArray(yamlValue.proxies) && yamlValue.proxies.length > 0) {
+      return createSubscriptionDocument(yamlValue.proxies, "clash-yaml");
+    }
+    if (yamlValue["proxy-providers"] && Object.keys(yamlValue["proxy-providers"]).length > 0) {
+      throw new Error("当前订阅只包含远程 proxy-providers，请导入最终 Clash YAML");
+    }
+  }
+
+  const proxies = parseUriProxyList(text);
+  return createSubscriptionDocument(proxies, text.includes("://") ? "uri-list" : "base64-uri-list");
+}
+
+export function parseClashYamlProxies(yamlContent) {
+  try {
+    const text = stripBom(yamlContent);
+    const value = YAML.parse(text);
+    if (!value || !Array.isArray(value.proxies)) return [];
+    return createSubscriptionDocument(value.proxies, "clash-yaml").nodes;
+  } catch {
+    return [];
+  }
+}
+
+export function parseBase64Subscription(rawText) {
+  try { return createSubscriptionDocument(parseUriProxyList(rawText), "base64-uri-list").nodes; } catch { return []; }
+}
+
+export function parseSubscriptionContent(content) {
+  return parseSubscriptionDocument(content).nodes;
 }
 
 /**
@@ -571,7 +730,9 @@ export function selectSingaporeRelay(nodes = []) {
 /**
  * 根据选中的节点构建独立端口通道表 (支持稳定端口复用)
  */
-export function buildPlanFromSelectedNodes(selectedNodes = [], startPort = 7892, { relayNodeName = "", previousPlan = [] } = {}) {
+export function buildPlanFromSelectedNodes(selectedNodes = [], startPort = 7892, { relayNodeName = "", previousPlan = [], portPool = [] } = {}) {
+  const availablePorts = [...new Set((portPool || []).map(Number).filter(Number.isInteger))];
+  const allowedPorts = new Set(availablePorts);
   const prevPortByFp = new Map();
   for (const prev of previousPlan) {
     if (prev && prev.fingerprint && prev.port) {
@@ -589,7 +750,7 @@ export function buildPlanFromSelectedNodes(selectedNodes = [], startPort = 7892,
     const fp = computeNodeFingerprint(node);
     if (prevPortByFp.has(fp)) {
       const p = prevPortByFp.get(fp);
-      if (!usedPorts.has(p)) {
+      if (!usedPorts.has(p) && (allowedPorts.size === 0 || allowedPorts.has(p))) {
         portAssignments[i] = p;
         usedPorts.add(p);
       }
@@ -600,8 +761,11 @@ export function buildPlanFromSelectedNodes(selectedNodes = [], startPort = 7892,
   let candidatePort = startPort;
   for (let i = 0; i < selectedNodes.length; i++) {
     if (portAssignments[i] === 0) {
-      while (usedPorts.has(candidatePort)) {
-        candidatePort++;
+      if (availablePorts.length > 0) {
+        candidatePort = availablePorts.find((port) => !usedPorts.has(port));
+        if (!candidatePort) throw new Error("可用端口池数量不足，无法为全部节点建立独立通道");
+      } else {
+        while (usedPorts.has(candidatePort)) candidatePort++;
       }
       portAssignments[i] = candidatePort;
       usedPorts.add(candidatePort);

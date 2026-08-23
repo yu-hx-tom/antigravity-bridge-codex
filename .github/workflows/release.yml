@@ -31,6 +31,18 @@ jobs:
           npm test
           npm run check
 
+      - name: Install pinned Mihomo core
+        run: npm run install:mihomo
+
+      - name: Install pinned CLIProxyAPI core
+        run: npm run install:cliproxy
+
+      - name: Verify Mihomo configuration without starting it
+        run: npm run verify:mihomo
+
+      - name: Verify isolated Mihomo loopback runtime
+        run: npm run verify:mihomo:runtime
+
       - name: Build Standalone Windows Distribution & Native Cockpit EXE
         run: npm run build:exe
 

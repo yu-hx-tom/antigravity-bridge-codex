@@ -5,8 +5,12 @@
   "type": "module",
   "scripts": {
     "start": "node server.mjs",
+    "install:cliproxy": "node scripts/install-cliproxy.mjs",
+    "install:mihomo": "node scripts/install-mihomo.mjs",
+    "verify:mihomo": "node scripts/verify-mihomo-binary.mjs",
+    "verify:mihomo:runtime": "node scripts/verify-mihomo-runtime.mjs",
     "test": "node --test \"test/*.test.mjs\"",
-    "check": "node --check server.mjs && node --check subscription.mjs && node --check telemetry.mjs && node --check xiyou-runtime.mjs && node --check core.mjs && node --check history.mjs && node --check protocol.mjs && node --check transaction.mjs && node --check public/app.js && node --check scripts/inject-xiyou-script.mjs && node --check scripts/build-exe.mjs",
+    "check": "node --check server.mjs && node --check subscription.mjs && node --check telemetry.mjs && node --check xiyou-runtime.mjs && node --check mihomo-core.mjs && node --check security.mjs && node --check core.mjs && node --check history.mjs && node --check protocol.mjs && node --check transaction.mjs && node --check public/app.js && node --check scripts/inject-xiyou-script.mjs && node --check scripts/install-cliproxy.mjs && node --check scripts/install-mihomo.mjs && node --check scripts/verify-mihomo-binary.mjs && node --check scripts/verify-mihomo-runtime.mjs && node --check scripts/build-exe.mjs",
     "build:exe": "node scripts/build-exe.mjs",
     "verify:catalog": "node scripts/verify-codex-catalog.mjs",
     "verify:live": "node scripts/verify-live.mjs",

@@ -7,6 +7,8 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import test from "node:test";
 import { atomicWriteJson, createSnapshot, updateSnapshotState } from "../transaction.mjs";
+import { fetchSubscriptionText } from "../server.mjs";
+import { parseSubscriptionDocument } from "../subscription.mjs";
 
 async function freePort() {
   const server = net.createServer();
@@ -27,6 +29,27 @@ async function waitForPage(url) {
   }
   throw new Error("test server did not start");
 }
+
+test("subscription download follows redirects and parses content even with a wrong Content-Type", async () => {
+  const subscriptionServer = http.createServer((request, response) => {
+    if (request.url === "/start") {
+      response.writeHead(302, { Location: "/final" });
+      response.end();
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    response.end('\uFEFFproxies:\n  - name: "新加坡 | 重定向样本"\n    type: trojan\n    server: redirect.example\n    port: 443\n    password: synthetic-password\n');
+  });
+  await new Promise((resolve) => subscriptionServer.listen(0, "127.0.0.1", resolve));
+  try {
+    const text = await fetchSubscriptionText(`http://127.0.0.1:${subscriptionServer.address().port}/start`);
+    const document = parseSubscriptionDocument(text);
+    assert.equal(document.nodes.length, 1);
+    assert.equal(document.nodes[0].name, "新加坡 | 重定向样本");
+  } finally {
+    await new Promise((resolve) => subscriptionServer.close(resolve));
+  }
+});
 
 test("Store launcher performs a recoverable one-click takeover", async () => {
   const source = await fs.readFile(path.resolve(import.meta.dirname, "..", "server.mjs"), "utf8");
@@ -64,6 +87,7 @@ test("local dashboard serves a protected API and allows live model switching", {
       BRIDGE_CODEX_HOME: liveCodexHome,
       BRIDGE_PORT: String(port),
       BRIDGE_NO_OPEN: "1",
+      BRIDGE_NO_CORE_AUTOSTART: "1",
     },
     stdio: "ignore",
   });
@@ -85,6 +109,25 @@ test("local dashboard serves a protected API and allows live model switching", {
     assert.equal(body.codex.configPath, path.join(liveCodexHome, "config.toml"));
     assert.equal(body.codex.authPath, path.join(liveCodexHome, "auth.json"));
     assert.equal(body.paths.liveCodexHome, liveCodexHome);
+
+    const fastExitRestore = await fetch(`http://127.0.0.1:${port}/api/codex/restore`, {
+      method: "POST",
+      headers: { "X-Bridge-Key": token, "Content-Type": "application/json" },
+      body: JSON.stringify({ skipIfInactive: true }),
+    });
+    assert.equal(fastExitRestore.status, 200);
+    assert.equal((await fastExitRestore.json()).skipped, true);
+
+    const defaultMode = await fetch(`http://127.0.0.1:${port}/api/network/settings`, {
+      method: "POST",
+      headers: { "X-Bridge-Key": token, "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "default" }),
+    });
+    assert.equal(defaultMode.status, 200);
+    const defaultModeBody = await defaultMode.json();
+    assert.equal(defaultModeBody.networkSettings.mode, "default");
+    assert.equal(defaultModeBody.networkSettings.activation.state, "inactive");
+    assert.deepEqual(defaultModeBody.egressPlan, []);
 
     // Test live model switching endpoint
     const switchRes = await fetch(`http://127.0.0.1:${port}/api/codex/model`, {
@@ -130,29 +173,34 @@ test("imported subscription nodes survive a Bridge restart", { timeout: 20_000 }
     const firstPort = await freePort();
     child = spawn(process.execPath, ["server.mjs"], {
       cwd: path.resolve(import.meta.dirname, ".."),
-      env: { ...process.env, BRIDGE_DATA_DIR: dataDir, BRIDGE_CODEX_HOME: liveCodexHome, BRIDGE_PORT: String(firstPort), BRIDGE_NO_OPEN: "1" },
+      env: { ...process.env, BRIDGE_DATA_DIR: dataDir, BRIDGE_CODEX_HOME: liveCodexHome, BRIDGE_PORT: String(firstPort), BRIDGE_NO_OPEN: "1", BRIDGE_NO_CORE_AUTOSTART: "1" },
       stdio: "ignore",
     });
     await waitForPage(`http://127.0.0.1:${firstPort}/`);
     const imported = await fetch(`http://127.0.0.1:${firstPort}/api/network/fetch-nodes`, {
       method: "POST",
       headers: { "X-Bridge-Key": "cache-ui-secret", "Content-Type": "application/json" },
-      body: JSON.stringify({ subscriptionUrl }),
+      body: JSON.stringify({ subscriptionUrl, channelLimit: 8, manualPorts: [18001, 18002] }),
     });
     assert.equal(imported.status, 200);
     assert.equal((await imported.json()).nodes.length, 1);
+    const sourcePath = path.join(dataDir, "mihomo", "source.yaml");
+    const sourceBeforeRestart = await fs.readFile(sourcePath, "utf8");
+    const sourceMtimeBeforeRestart = (await fs.stat(sourcePath)).mtimeMs;
+    assert.match(sourceBeforeRestart, /新加坡 \| 测试专线/);
     child.kill();
     await new Promise((resolve) => child.once("exit", resolve));
 
     const storedBeforeRestart = JSON.parse(await fs.readFile(path.join(dataDir, "settings.json"), "utf8"));
-    storedBeforeRestart.networkSettings.activation = { state: "prepared", scriptHash: "draft-only" };
-    storedBeforeRestart.networkSettings.pendingEgressPlan = [{ id: "draft", port: 7892 }];
+    storedBeforeRestart.networkSettings.backend = "embedded-mihomo";
+    storedBeforeRestart.networkSettings.activation = { state: "awaiting_save", scriptHash: "draft-only" };
+    storedBeforeRestart.networkSettings.pendingEgressPlan = [{ id: "draft", port: 17892 }];
     await fs.writeFile(path.join(dataDir, "settings.json"), JSON.stringify(storedBeforeRestart));
 
     const secondPort = await freePort();
     child = spawn(process.execPath, ["server.mjs"], {
       cwd: path.resolve(import.meta.dirname, ".."),
-      env: { ...process.env, BRIDGE_DATA_DIR: dataDir, BRIDGE_CODEX_HOME: liveCodexHome, BRIDGE_PORT: String(secondPort), BRIDGE_NO_OPEN: "1" },
+      env: { ...process.env, BRIDGE_DATA_DIR: dataDir, BRIDGE_CODEX_HOME: liveCodexHome, BRIDGE_PORT: String(secondPort), BRIDGE_NO_OPEN: "1", BRIDGE_NO_CORE_AUTOSTART: "1" },
       stdio: "ignore",
     });
     await waitForPage(`http://127.0.0.1:${secondPort}/`);
@@ -161,8 +209,14 @@ test("imported subscription nodes survive a Bridge restart", { timeout: 20_000 }
     assert.equal(settings.networkSettings.subscriptionUrl, subscriptionUrl);
     assert.equal(settings.networkSettings.candidateNodes.length, 1);
     assert.equal(settings.networkSettings.candidateNodes[0].name, "新加坡 | 测试专线");
+    assert.equal(settings.networkSettings.channelLimit, 8);
+    assert.deepEqual(settings.networkSettings.manualPorts, [18001, 18002]);
+    assert.deepEqual(settings.networkSettings.channelPorts, [18001, 18002, 17892, 17893, 17894, 17895, 17896, 17897]);
     assert.equal(settings.networkSettings.activation.state, "inactive");
     assert.equal(settings.networkSettings.pendingEgressPlan.length, 0);
+    assert.equal(settings.networkSettings.lastLatencyTestAt, null);
+    assert.equal(await fs.readFile(sourcePath, "utf8"), sourceBeforeRestart);
+    assert.equal((await fs.stat(sourcePath)).mtimeMs, sourceMtimeBeforeRestart);
   } finally {
     if (child && child.exitCode === null) child.kill();
     await new Promise((resolve) => subscriptionServer.close(resolve));
@@ -194,6 +248,7 @@ test("bridge startup restores an interrupted Codex takeover", { timeout: 15_000 
       BRIDGE_CODEX_HOME: liveCodexHome,
       BRIDGE_PORT: String(port),
       BRIDGE_NO_OPEN: "1",
+      BRIDGE_NO_CORE_AUTOSTART: "1",
     },
     stdio: "ignore",
   });

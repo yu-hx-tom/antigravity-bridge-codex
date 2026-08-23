@@ -2,6 +2,7 @@
 node_modules/
 dist/
 dist-staging/
+dist-*/
 project/
 *.log
 *.tmp
@@ -13,3 +14,7 @@ diagnostics/
 backups/
 *.dpapi
 *.key
+bin/mihomo.exe
+bin/mihomo.source.json
+bin/cli-proxy-api.exe
+bin/cli-proxy.source.json
