@@ -288,7 +288,21 @@ function updateModalNodeTip() {
   }
 }
 
+function updateBrowserProfileTip() {
+  const local = Boolean($("#useLocalBrowser")?.checked);
+  const tip = $("#ipCheckTip");
+  const button = $("#confirmOauth");
+  if (tip) {
+    tip.innerHTML = local
+      ? "💡 将调用电脑上已安装的 Chrome/Edge，并自动复用包含 Google 登录信息的用户配置。Google 已登录时通常无需再次输入密码；后台 Token 交换仍会使用上面选择的出口。"
+      : "💡 启动后隔离浏览器将<b>自动打开两个标签页</b>：<br/><b>Tab 1</b> 访问 <code>ip.sb</code> 秒开验证当前真实出口 IP；<br/><b>Tab 2</b> 访问 Google OAuth 授权页。肉眼确认 IP 安全后再输入密码！";
+  }
+  if (button) button.textContent = local ? "🚀 使用本机浏览器登录" : "🚀 启动安全隔离浏览器登录";
+}
+
 $("#proxyNodeSelect")?.addEventListener("change", updateModalNodeTip);
+$("#useLocalBrowser")?.addEventListener("change", updateBrowserProfileTip);
+updateBrowserProfileTip();
 
 $("#closeOauthModal")?.addEventListener("click", () => $("#oauthModal")?.close());
 $("#cancelOauth")?.addEventListener("click", () => $("#oauthModal")?.close());
@@ -309,16 +323,17 @@ $("#confirmOauth")?.addEventListener("click", async () => {
   const opt = select?.selectedOptions?.[0];
   const proxyPort = Number(select?.value) || 0;
   const proxyName = opt?.dataset.name || "默认网络";
+  const useLocalProfile = Boolean($("#useLocalBrowser")?.checked);
 
   $("#oauthModal")?.close();
-  showToast(`正在调起专属安全浏览器 (节点: ${proxyName})...`);
+  showToast(`${useLocalProfile ? "正在调起本机浏览器" : "正在调起专属安全浏览器"} (节点: ${proxyName})...`);
 
   try {
     const result = await runBusy("oauth", () => api("/api/oauth/start", {
       method: "POST",
-      body: JSON.stringify({ proxyPort, proxyName, launchBrowser: true }),
+      body: JSON.stringify({ proxyPort, proxyName, launchBrowser: true, useLocalProfile }),
     }));
-    showToast("安全隔离浏览器已调起，请确认出口 IP 后登录", false);
+    showToast(useLocalProfile ? "本机浏览器已调起，请完成 Google 授权" : "安全隔离浏览器已调起，请确认出口 IP 后登录", false);
     await pollOAuth(result.state);
   } catch (error) {
     showToast(error.message, true);

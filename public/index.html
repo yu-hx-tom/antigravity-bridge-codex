@@ -201,7 +201,7 @@
         <button id="closeOauthModal" class="close-btn" type="button">×</button>
       </div>
       <div class="modal-body">
-        <p class="modal-desc">为当前登录会话分配专属代理节点。网桥将通过独立隔离浏览器启动登录，并为你展示真实出口 IP 确认页。</p>
+        <p class="modal-desc">为当前登录会话分配专属代理节点。默认使用临时隔离浏览器；如果电脑上的 Chrome/Edge 已经登录 Google，可改用本机浏览器配置。</p>
 
         <div class="form-group" style="margin-top: 12px;">
           <label for="proxyNodeSelect">选择代理节点 / 出口</label>
@@ -210,17 +210,22 @@
           </select>
         </div>
 
+        <label class="browser-profile-option" for="useLocalBrowser">
+          <input id="useLocalBrowser" type="checkbox">
+          <span><strong>使用本机 Chrome/Edge 已登录状态</strong><small>复用电脑现有浏览器配置，不再创建临时浏览器用户目录。已打开的浏览器可能会直接复用现有窗口。</small></span>
+        </label>
+
         <div class="ip-check-card" id="ipCheckCard" style="margin-top: 14px;">
           <div class="ip-check-header">
             <span class="health-dot" style="background: #3b82f6;"></span>
             <strong id="selectedNodeTitle">请选择已激活的真实出口通道</strong>
           </div>
-          <p class="ip-check-tip">💡 启动后浏览器将<b>自动打开两个标签页</b>：<br/><b>Tab 1</b> 访问 <code>ip.sb</code> 秒开验证当前真实出口 IP；<br/><b>Tab 2</b> 访问 Google OAuth 授权页。肉眼确认 IP 安全后再输入密码！</p>
+          <p class="ip-check-tip" id="ipCheckTip">💡 启动后隔离浏览器将<b>自动打开两个标签页</b>：<br/><b>Tab 1</b> 访问 <code>ip.sb</code> 秒开验证当前真实出口 IP；<br/><b>Tab 2</b> 访问 Google OAuth 授权页。肉眼确认 IP 安全后再输入密码！</p>
         </div>
       </div>
       <div class="modal-footer">
         <button class="button ghost" id="cancelOauth" type="button">取消</button>
-        <button class="button primary" id="confirmOauth" type="button">🚀 启动安全隔离浏览器登录</button>
+        <button class="button primary" id="confirmOauth" type="button">🚀 启动浏览器登录</button>
       </div>
     </div>
   </dialog>

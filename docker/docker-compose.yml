@@ -1,0 +1,19 @@
+services:
+  antigravity-bridge:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: antigravity-bridge
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      BRIDGE_DATA_DIR: /data
+      BRIDGE_HOST: 0.0.0.0
+      BRIDGE_PORT: 8787
+      HTTP_PROXY: ${HTTP_PROXY:-http://192.168.5.21:3755}
+      HTTPS_PROXY: ${HTTPS_PROXY:-http://192.168.5.21:3755}
+      http_proxy: ${http_proxy:-http://192.168.5.21:3755}
+      https_proxy: ${https_proxy:-http://192.168.5.21:3755}
+    volumes:
+      - ../data:/data
