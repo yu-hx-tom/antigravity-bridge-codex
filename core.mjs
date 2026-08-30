@@ -25,6 +25,7 @@ function numberOrNull(value) {
 }
 
 export function toPortablePath(value) {
+  if (/^[A-Za-z]:[\\/]/.test(String(value))) return String(value).replaceAll("\\", "/");
   return path.resolve(value).replaceAll("\\", "/");
 }
 

@@ -60,7 +60,7 @@ const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(ROOT, "public");
 const CLIPROXY_LOCK_PATH = path.join(ROOT, "cliproxy.lock.json");
 const APP_VERSION = "0.5.0";
-const UI_HOST = "127.0.0.1";
+const UI_HOST = process.env.BRIDGE_HOST || "127.0.0.1";
 const UI_PORT = Number(process.env.BRIDGE_PORT || 8787);
 const MIHOMO_CONTROLLER_PORT = 19090;
 const DEFAULT_CHANNEL_LIMIT = 5;
@@ -405,10 +405,12 @@ function findOnPath(names) {
 
 function detectProxyBinary() {
   const candidates = [
+    path.join(ROOT, "bin", "cli-proxy-api"),
     path.join(ROOT, "bin", "cli-proxy-api.exe"),
+    path.join(BIN_DIR, "cli-proxy-api"),
     path.join(BIN_DIR, "cli-proxy-api.exe"),
     runtime.settings.proxyBinary,
-    findOnPath(["cli-proxy-api.exe", "CLIProxyAPI.exe", "cliproxyapi.exe"]),
+    findOnPath(["cli-proxy-api", "CLIProxyAPI", "cliproxyapi", "cli-proxy-api.exe", "CLIProxyAPI.exe", "cliproxyapi.exe"]),
   ].filter(Boolean);
   return candidates.find((candidate) => fsSync.existsSync(candidate)) || "";
 }
@@ -591,7 +593,9 @@ async function startProxy() {
 
   runtime.proxyStarting = true;
   try {
-    await writeProxyConfig();
+      await writeProxyConfig({
+        proxyUrl: process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || "",
+      });
     const child = spawn(binary, ["--config", CONFIG_PATH], {
       cwd: DATA_DIR,
       windowsHide: true,
@@ -662,7 +666,9 @@ async function inspectProxyCompatibility(force = false) {
     return value;
   }
   const binarySha256 = await hashFile(binaryPath);
-  const expectedSha256 = lock?.assets?.[architecture]?.binarySha256?.toLowerCase() || null;
+  const platformKey = `${process.platform}_${architecture}`;
+  const expectedSha256 = (lock?.platforms?.[platformKey]?.binarySha256
+    || lock?.assets?.[architecture]?.binarySha256)?.toLowerCase() || null;
   let output = "";
   if (expectedSha256 && binarySha256 === expectedSha256) {
     try {
@@ -4157,12 +4163,14 @@ async function handleV1Proxy(request, response, url) {
 async function requestHandler(request, response) {
   try {
     const host = String(request.headers.host || "").split(":")[0];
-    if (!["127.0.0.1", "localhost", "[::1]"].includes(host)) {
+    const localOnly = !["0.0.0.0", "::"].includes(UI_HOST);
+    if (localOnly && !["127.0.0.1", "localhost", "[::1]"].includes(host)) {
       response.writeHead(403).end();
       return;
     }
     const url = new URL(request.url, `http://${request.headers.host}`);
-    if (url.pathname.startsWith("/api/")) await handleApi(request, response, url);
+    if (url.pathname === "/health") sendJson(response, 200, { status: "ok" });
+    else if (url.pathname.startsWith("/api/")) await handleApi(request, response, url);
     else if (url.pathname.startsWith("/v1/")) await handleV1Proxy(request, response, url);
     else await serveStatic(response, url.pathname);
   } catch (error) {
