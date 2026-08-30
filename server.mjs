@@ -567,13 +567,14 @@ async function waitForProxy(timeoutMs = 20_000) {
   throw new Error("CLIProxyAPI 启动超时，请查看运行日志");
 }
 
-async function writeProxyConfig() {
+async function writeProxyConfig({ proxyUrl = "" } = {}) {
   await fs.writeFile(CONFIG_PATH, createProxyConfig({
     port: runtime.settings.proxyPort,
     authDir: AUTH_DIR,
     clientKey: runtime.settings.clientKey,
     managementKey: runtime.settings.managementKey,
     defaultModel: runtime.settings.defaultModel || "gemini-3.7-flash-high",
+    proxyUrl,
   }), "utf8");
 }
 
@@ -2704,24 +2705,67 @@ async function getAvailableProxyNodes() {
   return result;
 }
 
-function findBrowserPath() {
-  const candidates = [
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-    path.join(os.homedir(), "AppData", "Local", "Google", "Chrome", "Application", "chrome.exe"),
-    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-    path.join(os.homedir(), "AppData", "Local", "Microsoft", "Edge", "Application", "msedge.exe"),
+function browserCandidates() {
+  return [
+    {
+      path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+      userDataDir: path.join(os.homedir(), "AppData", "Local", "Google", "Chrome", "User Data"),
+    },
+    {
+      path: "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+      userDataDir: path.join(os.homedir(), "AppData", "Local", "Google", "Chrome", "User Data"),
+    },
+    {
+      path: path.join(os.homedir(), "AppData", "Local", "Google", "Chrome", "Application", "chrome.exe"),
+      userDataDir: path.join(os.homedir(), "AppData", "Local", "Google", "Chrome", "User Data"),
+    },
+    {
+      path: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+      userDataDir: path.join(os.homedir(), "AppData", "Local", "Microsoft", "Edge", "User Data"),
+    },
+    {
+      path: "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+      userDataDir: path.join(os.homedir(), "AppData", "Local", "Microsoft", "Edge", "User Data"),
+    },
+    {
+      path: path.join(os.homedir(), "AppData", "Local", "Microsoft", "Edge", "Application", "msedge.exe"),
+      userDataDir: path.join(os.homedir(), "AppData", "Local", "Microsoft", "Edge", "User Data"),
+    },
   ];
-  for (const p of candidates) {
-    if (fsSync.existsSync(p)) return p;
-  }
-  return null;
 }
 
-async function launchSafeBrowser({ authUrl, proxyPort, nodeName }) {
-  const browserPath = findBrowserPath();
-  if (!browserPath) {
+async function findBrowserLaunchTarget() {
+  const available = browserCandidates().filter((candidate) => fsSync.existsSync(candidate.path));
+  if (!available.length) return null;
+
+  const inspected = await Promise.all(available.map(async (candidate) => {
+    try {
+      const localState = JSON.parse(await fs.readFile(path.join(candidate.userDataDir, "Local State"), "utf8"));
+      const profiles = localState.profile?.info_cache || {};
+      const lastUsed = String(localState.profile?.last_used || "Default");
+      const profileNames = Object.keys(profiles);
+      const googleProfile = profileNames.find((name) => {
+        const info = profiles[name] || {};
+        return Boolean(info.gaia_name || info.user_name || info.gaia_id);
+      });
+      return {
+        ...candidate,
+        profileDirectory: googleProfile || (profiles[lastUsed] ? lastUsed : "Default"),
+        hasGoogleProfile: Boolean(googleProfile),
+      };
+    } catch {
+      return { ...candidate, profileDirectory: "Default", hasGoogleProfile: false };
+    }
+  }));
+
+  return inspected.find((candidate) => candidate.hasGoogleProfile)
+    || inspected.find((candidate) => path.basename(candidate.path).toLowerCase() === "chrome.exe")
+    || inspected[0];
+}
+
+async function launchSafeBrowser({ authUrl, proxyPort, nodeName, useLocalProfile = false }) {
+  const browser = await findBrowserLaunchTarget();
+  if (!browser) {
     throw new Error("未在系统中找到 Chrome 或 Edge 浏览器，请手动复制授权链接在浏览器中打开");
   }
 
@@ -2729,78 +2773,125 @@ async function launchSafeBrowser({ authUrl, proxyPort, nodeName }) {
   const effectivePort = verified.mode === "default" ? (Number(proxyPort) || await detectActiveProxyPort()) : verified.proxyPort;
 
   const tempProfile = path.join(os.tmpdir(), `abc-oauth-profile-${effectivePort || "default"}-${Date.now()}`);
-  const args = [
-    `--user-data-dir=${tempProfile}`,
-    "--no-first-run",
-    "--no-default-browser-check",
-  ];
+  const args = useLocalProfile
+    ? [`--profile-directory=${browser.profileDirectory}`, "--new-window"]
+    : [
+        `--user-data-dir=${tempProfile}`,
+        "--no-first-run",
+        "--no-default-browser-check",
+      ];
 
-  if (effectivePort > 0) {
+  // A running Chrome process ignores --proxy-server for a reused local profile.
+  // The OAuth backend is proxied separately below, so never imply browser proxying here.
+  if (effectivePort > 0 && !useLocalProfile) {
     args.push(`--proxy-server=http://127.0.0.1:${effectivePort}`);
   }
 
-  args.push("https://ip.sb");
+  if (!useLocalProfile) args.push("https://ip.sb");
   args.push(authUrl);
 
-  const child = spawn(browserPath, args, {
+  const child = spawn(browser.path, args, {
     detached: true,
     stdio: "ignore",
   });
   child.unref();
 
-  addLog("oauth", `已调起隔离安全浏览器（节点: ${nodeName || "独立出口"}, 生效端口: ${effectivePort}）`);
-  return { launched: true, browser: path.basename(browserPath), port: effectivePort };
+  addLog(
+    "oauth",
+    `${useLocalProfile ? "已调起本机浏览器登录" : "已调起隔离安全浏览器"}（${path.basename(browser.path)} / ${browser.profileDirectory}, 节点: ${nodeName || "独立出口"}, 生效端口: ${effectivePort}）`,
+  );
+  return { launched: true, browser: path.basename(browser.path), profileDirectory: browser.profileDirectory, port: effectivePort, localProfile: useLocalProfile };
+}
+
+async function getGlobalProxyUrl() {
+  const payload = await proxyRequest("/proxy-url", { management: true });
+  return String(payload?.["proxy-url"] || "").trim();
+}
+
+async function setGlobalProxyUrl(proxyUrl = "") {
+  const value = String(proxyUrl || "").trim();
+  if (value) {
+    await proxyRequest("/proxy-url", { management: true, method: "PUT", body: { value } });
+  } else {
+    await proxyRequest("/proxy-url", { management: true, method: "DELETE" });
+  }
+}
+
+async function restoreOAuthProxy(pending) {
+  try {
+    await setGlobalProxyUrl(pending?.previousProxyUrl || "");
+  } finally {
+    await fs.rm(CONFIG_PATH, { force: true });
+  }
 }
 
 async function startOAuth(options = {}) {
   await startProxy();
   const proxyPort = Number(options.proxyPort) || 0;
   const proxyName = String(options.proxyName || "").trim();
+  const useLocalProfile = Boolean(options.useLocalProfile);
 
   // 严格执行 Egress 门禁
   const verified = await requireVerifiedEgress(proxyPort);
   const effectivePort = verified.mode === "default" ? (proxyPort || await detectActiveProxyPort()) : verified.proxyPort;
 
   const existingAccounts = await getAccounts(true).catch(() => []);
-  const payload = await proxyRequest("/antigravity-auth-url?is_webui=true", { management: true });
-  if (!payload.url || !payload.state) throw new Error("CLIProxyAPI 未返回 OAuth 地址");
+  const previousProxyUrl = await getGlobalProxyUrl();
+  const oauthProxyUrl = effectivePort > 0 ? `http://127.0.0.1:${effectivePort}` : "";
+  let state = "";
+  try {
+    // CLIProxyAPI exchanges the authorization code in the background process,
+    // not in the browser. Configure its global proxy before the callback arrives.
+    await writeProxyConfig({ proxyUrl: oauthProxyUrl });
+    await setGlobalProxyUrl(oauthProxyUrl);
+    const payload = await proxyRequest("/antigravity-auth-url?is_webui=true", { management: true });
+    if (!payload.url || !payload.state) throw new Error("CLIProxyAPI 未返回 OAuth 地址");
+    state = payload.state;
 
-  if (payload.state) {
-    pendingOAuthStates.set(payload.state, {
+    pendingOAuthStates.set(state, {
       proxyPort: effectivePort,
       proxyName,
       existingAccountKeys: existingAccounts.flatMap(accountIdentityKeys),
+      previousProxyUrl,
       createdAt: Date.now(),
     });
-  }
 
-  let browserResult = null;
-  if (options.launchBrowser) {
-    browserResult = await launchSafeBrowser({
-      authUrl: payload.url,
-      proxyPort,
-      nodeName: proxyName,
-    });
-  }
+    let browserResult = null;
+    if (options.launchBrowser) {
+      browserResult = await launchSafeBrowser({
+        authUrl: payload.url,
+        proxyPort,
+        nodeName: proxyName,
+        useLocalProfile,
+      });
+    }
 
-  addLog("oauth", `已创建 Antigravity OAuth 登录会话${proxyName ? ` (指定节点: ${proxyName})` : ""}`);
-  return { url: payload.url, state: payload.state, browser: browserResult };
+    addLog("oauth", `已创建 Antigravity OAuth 登录会话${proxyName ? ` (指定节点: ${proxyName})` : ""}`);
+    return { url: payload.url, state: payload.state, browser: browserResult };
+  } catch (error) {
+    if (state) pendingOAuthStates.delete(state);
+    await restoreOAuthProxy({ previousProxyUrl }).catch((restoreError) => addError("oauth", restoreError));
+    throw error;
+  }
 }
 
 async function oauthStatus(state) {
-  const payload = await proxyRequest(`/get-auth-status?state=${encodeURIComponent(state)}`, { management: true });
-  if (payload.status === "ok") {
-    runtime.accountCache.at = 0;
-    runtime.modelCache.at = 0;
+  const pending = pendingOAuthStates.get(state);
+  try {
+    const payload = await proxyRequest(`/get-auth-status?state=${encodeURIComponent(state)}`, { management: true });
+    if (payload.status === "ok") {
+      runtime.accountCache.at = 0;
+      runtime.modelCache.at = 0;
 
-    const pending = pendingOAuthStates.get(state);
-    if (pending && pending.proxyName) {
-      const accounts = await getAccounts(true);
-      if (accounts.length > 0) {
+      if (pending) {
+        const accounts = await getAccounts(true);
         const existingKeys = new Set(pending.existingAccountKeys || []);
         const target = accounts.find((account) => accountIdentityKeys(account).every((key) => !existingKeys.has(key)))
           || [...accounts].sort((a, b) => Date.parse(b.lastRefresh || 0) - Date.parse(a.lastRefresh || 0))[0];
-        if (target) {
+        if (!target) {
+          throw new Error("Google OAuth 已完成，但本地没有生成账号凭据文件，请检查核心日志中的 Token 交换错误");
+        }
+        if (pending.proxyName) {
           if (!runtime.settings.accountProxies) runtime.settings.accountProxies = {};
           const matchedEgress = (runtime.egressPlan || []).find((item) => Number(item.port) === Number(pending.proxyPort));
           runtime.settings.accountProxies[target.email || target.id] = {
@@ -2819,12 +2910,21 @@ async function oauthStatus(state) {
           addLog("oauth", `账号 ${target.email || target.id} 已成功绑定节点: ${pending.proxyName} (出口端口 ${pending.proxyPort})`);
         }
       }
+
+      addLog("oauth", "Google OAuth 登录完成");
+    }
+    if (pending && ["ok", "error"].includes(payload.status)) {
+      await restoreOAuthProxy(pending);
       pendingOAuthStates.delete(state);
     }
-
-    addLog("oauth", "Google OAuth 登录完成");
+    return payload;
+  } catch (error) {
+    if (pending) {
+      await restoreOAuthProxy(pending).catch((restoreError) => addError("oauth", restoreError));
+      pendingOAuthStates.delete(state);
+    }
+    throw error;
   }
-  return payload;
 }
 
 async function backupIfChanged(filePath, nextContent) {

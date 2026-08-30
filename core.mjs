@@ -32,13 +32,14 @@ export function tomlString(value) {
   return `"${String(value).replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
 }
 
-export function createProxyConfig({ port, authDir, clientKey, managementKey, defaultModel = "gemini-3.7-flash-high" }) {
+export function createProxyConfig({ port, authDir, clientKey, managementKey, defaultModel = "gemini-3.7-flash-high", proxyUrl = "" }) {
   const modelMappings = COMMON_MODEL_ALIASES
     .map((alias) => `  - from: "${alias.id}"\n    to: "${defaultModel}"`)
     .join("\n");
 
   return `host: "127.0.0.1"
 port: ${port}
+${proxyUrl ? `proxy-url: "${proxyUrl}"` : ""}
 
 tls:
   enable: false

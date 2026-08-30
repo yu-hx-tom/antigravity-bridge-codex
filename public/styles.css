@@ -432,6 +432,37 @@ footer { display: flex; justify-content: space-between; padding: 24px max(28px, 
   border-color: #3b82f6;
 }
 
+.browser-profile-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin-top: 14px;
+  padding: 10px 12px;
+  background: rgba(59, 130, 246, 0.08);
+  border: 1px solid rgba(59, 130, 246, 0.25);
+  border-radius: 8px;
+  color: #d1d5db;
+  cursor: pointer;
+}
+
+.browser-profile-option input {
+  margin-top: 3px;
+  accent-color: #3b82f6;
+}
+
+.browser-profile-option span {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.browser-profile-option small {
+  color: #9ca3af;
+  font-size: 11px;
+}
+
 .ip-check-card {
   background: rgba(255, 255, 255, 0.03);
   border: 1px dashed rgba(255, 255, 255, 0.15);
