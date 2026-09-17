@@ -9,7 +9,7 @@ $settingsPath = Join-Path $dataDir 'settings.json'
 if (-not (Test-Path -LiteralPath $settingsPath)) {
   throw 'Bridge settings were not found. Start Antigravity Codex Bridge first.'
 }
-$settings = Get-Content -Raw -LiteralPath $settingsPath | ConvertFrom-Json
+$settings = Get-Content -Raw -Encoding UTF8 -LiteralPath $settingsPath | ConvertFrom-Json
 $bridgePort = if ($env:BRIDGE_PORT) { $env:BRIDGE_PORT } else { '8787' }
 $bridgeUrl = 'http://127.0.0.1:' + $bridgePort
 $headers = @{ 'X-Bridge-Key' = $settings.uiKey }

@@ -72,11 +72,27 @@ export async function createSnapshot(liveHome, backupDir, fileNames) {
 }
 
 function manifestFiles(manifest) {
-  if (Array.isArray(manifest?.files)) return manifest.files;
-  return [
-    { name: "config.toml", existed: Boolean(manifest?.configExists), sha256: null },
-    { name: "auth.json", existed: Boolean(manifest?.authExists), sha256: null },
-  ];
+  let files = manifest?.files;
+  if (!Array.isArray(files)) {
+    if (typeof manifest?.configExists !== "boolean" || typeof manifest?.authExists !== "boolean") {
+      throw new Error("Backup manifest file list is missing");
+    }
+    files = [
+      { name: "config.toml", existed: manifest.configExists, sha256: null },
+      { name: "auth.json", existed: manifest.authExists, sha256: null },
+    ];
+  }
+  const names = new Set();
+  if (!files.length) throw new Error("Backup manifest file list is empty");
+  for (const file of files) {
+    if (!file || typeof file.name !== "string" || !file.name || /[\\/:]/.test(file.name)
+      || [".", ".."].includes(file.name) || typeof file.existed !== "boolean" || names.has(file.name)
+      || (file.existed && manifest.version >= 2 && !/^[a-f0-9]{64}$/.test(file.sha256 || ""))) {
+      throw new Error("Backup manifest contains an invalid file entry");
+    }
+    names.add(file.name);
+  }
+  return files;
 }
 
 export async function verifySnapshot(backupDir, manifest) {
@@ -99,11 +115,15 @@ export async function applyFiles(entries) {
   }
 }
 
-export async function restoreSnapshot(backupDir, manifest) {
+export async function restoreSnapshot(backupDir, manifest, { preserveFiles = [] } = {}) {
+  if (typeof manifest?.liveHome !== "string" || !path.isAbsolute(manifest.liveHome)) {
+    throw new Error("Backup manifest liveHome must be an absolute path");
+  }
   await verifySnapshot(backupDir, manifest);
   const liveHome = path.resolve(manifest.liveHome);
   await fs.mkdir(liveHome, { recursive: true });
   for (const file of manifestFiles(manifest)) {
+    if (preserveFiles.includes(file.name)) continue;
     const target = path.join(liveHome, file.name);
     if (!file.existed) {
       await fs.rm(target, { force: true });

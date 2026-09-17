@@ -9,17 +9,17 @@ export function extractOutputTokenUsage(payload) {
   // 1. OpenAI / standard format: payload.usage.completion_tokens / output_tokens
   if (payload.usage && typeof payload.usage === "object") {
     const out = payload.usage.output_tokens ?? payload.usage.completion_tokens;
-    if (typeof out === "number" && !isNaN(out)) return Math.max(0, Math.floor(out));
+    if (Number.isFinite(out)) return Math.max(0, Math.floor(out));
   }
 
   // 2. Responses API format: payload.response?.usage?.output_tokens
   if (payload.response?.usage && typeof payload.response.usage === "object") {
     const out = payload.response.usage.output_tokens ?? payload.response.usage.completion_tokens;
-    if (typeof out === "number" && !isNaN(out)) return Math.max(0, Math.floor(out));
+    if (Number.isFinite(out)) return Math.max(0, Math.floor(out));
   }
 
   // 3. Directly in payload.output_tokens
-  if (typeof payload.output_tokens === "number" && !isNaN(payload.output_tokens)) {
+  if (Number.isFinite(payload.output_tokens)) {
     return Math.max(0, Math.floor(payload.output_tokens));
   }
 
@@ -29,8 +29,7 @@ export function extractOutputTokenUsage(payload) {
 /**
  * 字符近似估算器 (仅当上游完全未提供任何 usage 时作为兜底 fallback，必须显式标记 estimated=true)
  */
-export function estimateOutputTokensFromText(text) {
-  if (!text || typeof text !== "string") return 0;
+function countOutputCharacters(text) {
   // 简单分词与字符混合启发式算法
   let cjkCount = 0;
   let nonCjkCount = 0;
@@ -42,13 +41,20 @@ export function estimateOutputTokensFromText(text) {
       nonCjkCount++;
     }
   }
-  const estimated = Math.ceil(cjkCount * 1.0 + nonCjkCount / 3.8);
-  return Math.max(1, estimated);
+  return { cjkCount, nonCjkCount };
+}
+
+export function estimateOutputTokensFromText(text) {
+  if (!text || typeof text !== "string") return 0;
+  const { cjkCount, nonCjkCount } = countOutputCharacters(text);
+  return Math.ceil(cjkCount + nonCjkCount / 3.8);
 }
 
 export class TelemetryCollector {
-  constructor({ clock = null } = {}) {
+  constructor({ clock = null, maxCompletedRequests = 100 } = {}) {
     this.clock = clock || (() => performance.now());
+    this.maxCompletedRequests = Number.isFinite(maxCompletedRequests)
+      ? Math.max(0, Math.floor(maxCompletedRequests)) : 100;
     this.requests = new Map(); // active & recent requests by requestId
     this.completedRequestIds = new Set();
 
@@ -59,6 +65,7 @@ export class TelemetryCollector {
     this.cancelledRequests = 0;
 
     this.totalOutputTokens = 0;
+    this.timedOutputTokens = 0;
     this.totalGenerationSeconds = 0;
     this.totalTtftMs = 0;
     this.ttftSampleCount = 0;
@@ -73,9 +80,10 @@ export class TelemetryCollector {
 
   beginRequest({ requestId, model = "", source = "user" }) {
     if (!requestId) return null;
+    if (this.requests.has(requestId)) return this.requests.get(requestId);
     const req = {
       requestId,
-      model,
+      model: String(model || "").slice(0, 256),
       source,
       startedAt: this.now(),
       firstOutputAt: null,
@@ -84,7 +92,8 @@ export class TelemetryCollector {
       tokenSource: "unknown",
       estimated: false,
       status: "running",
-      outputText: "",
+      cjkCount: 0,
+      nonCjkCount: 0,
       ttftMs: null,
       generationMs: null,
       totalDurationMs: null,
@@ -99,23 +108,25 @@ export class TelemetryCollector {
 
   markFirstOutput(requestId) {
     const req = this.requests.get(requestId);
-    if (!req || req.firstOutputAt !== null) return;
+    if (!req || req.status !== "running" || req.firstOutputAt !== null) return;
     req.firstOutputAt = this.now();
     req.ttftMs = Math.max(0, Math.round((req.firstOutputAt - req.startedAt) * 10) / 10);
   }
 
   addOutputText(requestId, textChunk) {
     const req = this.requests.get(requestId);
-    if (!req || !textChunk) return;
+    if (!req || req.status !== "running" || !textChunk) return;
     if (req.firstOutputAt === null) {
       this.markFirstOutput(requestId);
     }
-    req.outputText += String(textChunk);
+    const counts = countOutputCharacters(String(textChunk));
+    req.cjkCount += counts.cjkCount;
+    req.nonCjkCount += counts.nonCjkCount;
   }
 
   setUsage(requestId, usagePayload) {
     const req = this.requests.get(requestId);
-    if (!req) return;
+    if (!req || req.status !== "running") return;
     const extracted = extractOutputTokenUsage(usagePayload);
     if (extracted !== null) {
       req.outputTokens = extracted;
@@ -132,14 +143,12 @@ export class TelemetryCollector {
     if (this.completedRequestIds.has(requestId)) {
       return req;
     }
-    this.completedRequestIds.add(requestId);
-
     req.completedAt = this.now();
     if (req.firstOutputAt === null) {
       req.firstOutputAt = req.completedAt;
     }
 
-    if (finalText) req.outputText = finalText;
+    if (typeof finalText === "string") Object.assign(req, countOutputCharacters(finalText));
 
     if (usagePayload) {
       this.setUsage(requestId, usagePayload);
@@ -147,7 +156,7 @@ export class TelemetryCollector {
 
     // 若无真实 API usage，则执行 fallback 估算并显式标记 estimated=true
     if (req.tokenSource !== "api-usage") {
-      req.outputTokens = estimateOutputTokensFromText(req.outputText);
+      req.outputTokens = Math.ceil(req.cjkCount + req.nonCjkCount / 3.8);
       req.tokenSource = "tokenizer-estimate";
       req.estimated = true;
     }
@@ -165,12 +174,14 @@ export class TelemetryCollector {
     req.status = "completed";
     this.completedRequests++;
     this.lastActivityAt = new Date().toISOString();
+    this.retainCompleted(req);
     this.lastRecord = { ...req };
 
     // 会话全局聚合计算（若 includeInSessionAggregate = true）
     if (req.includeInSessionAggregate) {
       this.totalOutputTokens += req.outputTokens;
       this.totalGenerationSeconds += genSeconds;
+      if (genSeconds > 0) this.timedOutputTokens += req.outputTokens;
 
       if (req.ttftMs !== null) {
         this.totalTtftMs += req.ttftMs;
@@ -184,27 +195,39 @@ export class TelemetryCollector {
   failRequest(requestId, error = null) {
     const req = this.requests.get(requestId);
     if (!req || this.completedRequestIds.has(requestId)) return;
-    this.completedRequestIds.add(requestId);
     req.status = "failed";
     req.completedAt = this.now();
-    req.error = error?.message || String(error || "Unknown error");
+    req.error = String(error?.message || error || "Unknown error").slice(0, 2000);
     this.failedRequests++;
     this.lastActivityAt = new Date().toISOString();
+    this.retainCompleted(req);
   }
 
   cancelRequest(requestId) {
     const req = this.requests.get(requestId);
     if (!req || this.completedRequestIds.has(requestId)) return;
-    this.completedRequestIds.add(requestId);
     req.status = "cancelled";
     req.completedAt = this.now();
     this.cancelledRequests++;
     this.lastActivityAt = new Date().toISOString();
+    this.retainCompleted(req);
+  }
+
+  retainCompleted(req) {
+    delete req.cjkCount;
+    delete req.nonCjkCount;
+    this.completedRequestIds.add(req.requestId);
+    // ponytail: only recent terminal IDs are deduplicated; active requests are never evicted.
+    while (this.completedRequestIds.size > this.maxCompletedRequests) {
+      const oldest = this.completedRequestIds.values().next().value;
+      this.completedRequestIds.delete(oldest);
+      this.requests.delete(oldest);
+    }
   }
 
   snapshot() {
     const weightedAvg = this.totalGenerationSeconds > 0
-      ? Math.round((this.totalOutputTokens / this.totalGenerationSeconds) * 10) / 10
+      ? Math.round((this.timedOutputTokens / this.totalGenerationSeconds) * 10) / 10
       : 0;
 
     const avgTtft = this.ttftSampleCount > 0
@@ -242,6 +265,7 @@ export class TelemetryCollector {
     this.failedRequests = 0;
     this.cancelledRequests = 0;
     this.totalOutputTokens = 0;
+    this.timedOutputTokens = 0;
     this.totalGenerationSeconds = 0;
     this.totalTtftMs = 0;
     this.ttftSampleCount = 0;

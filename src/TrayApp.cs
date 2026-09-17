@@ -94,6 +94,12 @@ namespace AntigravityCodexBridge
         {
             try
             {
+                foreach (IPEndPoint listener in System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners())
+                {
+                    if (listener.Port == new Uri(uiUrl).Port && (IPAddress.Loopback.Equals(listener.Address)
+                        || IPAddress.Any.Equals(listener.Address) || IPAddress.IPv6Any.Equals(listener.Address)))
+                        throw new InvalidOperationException("Bridge 端口已被占用；旧托盘入口不会接管或停止已有服务，请使用桌面入口连接。");
+                }
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = "node.exe";
                 psi.Arguments = "server.mjs";
@@ -119,6 +125,7 @@ namespace AntigravityCodexBridge
             {
                 try
                 {
+                    if (nodeProcess == null || nodeProcess.HasExited) throw new InvalidOperationException("此托盘未持有运行中的后台服务");
                     if (string.IsNullOrEmpty(bridgeKey)) LoadBridgeKey();
                     HttpWebRequest request = (HttpWebRequest)WebRequest.Create(uiUrl + endpoint.TrimStart('/'));
                     request.Method = "POST";
@@ -177,8 +184,11 @@ namespace AntigravityCodexBridge
             trayIcon.Visible = false;
             try
             {
-                SendApi("api/codex/restore", "{}");
-                Thread.Sleep(500);
+                if (nodeProcess != null && !nodeProcess.HasExited)
+                {
+                    SendApi("api/codex/restore", "{}");
+                    Thread.Sleep(500);
+                }
             }
             catch { }
 

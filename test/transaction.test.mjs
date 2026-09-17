@@ -50,3 +50,17 @@ test("Codex takeover refuses a damaged backup", async () => {
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test("restoration rejects incomplete manifests instead of treating originals as missing", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ag-manifest-"));
+  try {
+    const configPath = path.join(root, "config.toml");
+    await fs.writeFile(configPath, "preserve-me");
+    await assert.rejects(restoreSnapshot(root, { liveHome: root }), /file list is missing/);
+    await assert.rejects(restoreSnapshot(root, { liveHome: root, files: [] }), /file list is empty/);
+    await assert.rejects(restoreSnapshot(root, { liveHome: root, files: [{ name: "../config.toml", existed: false }] }), /invalid file entry/);
+    assert.equal(await fs.readFile(configPath, "utf8"), "preserve-me");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

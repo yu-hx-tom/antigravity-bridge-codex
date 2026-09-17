@@ -7,6 +7,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import test from "node:test";
 import { atomicWriteJson, createSnapshot, updateSnapshotState } from "../transaction.mjs";
+import { createCodexApiAuth } from "../core.mjs";
 import { fetchSubscriptionText } from "../server.mjs";
 import { parseSubscriptionDocument } from "../subscription.mjs";
 
@@ -62,6 +63,8 @@ test("Store launcher performs a recoverable one-click takeover", async () => {
   assert.match(launcher, /\/api\/codex\/activate/);
   assert.match(launcher, /\/api\/codex\/reapply/);
   assert.match(launcher, /\/api\/codex\/restore/);
+  assert.match(launcher, /Get-Content -Raw -Encoding UTF8 -LiteralPath/);
+  assert.match(source, /Get-Content -Raw -Encoding UTF8 -LiteralPath/);
   assert.match(source, /\/api\/codex\/reapply/);
   assert.doesNotMatch(launcher, /WindowsApps/);
 });
@@ -234,7 +237,7 @@ test("bridge startup restores an interrupted Codex takeover", { timeout: 15_000 
   let manifest = await createSnapshot(liveCodexHome, backupDir, ["config.toml", "auth.json"]);
   manifest = await updateSnapshotState(backupDir, manifest, "applying");
   await fs.writeFile(path.join(liveCodexHome, "config.toml"), "model_provider = \"antigravity_local\"\n");
-  await fs.writeFile(path.join(liveCodexHome, "auth.json"), "{}\n");
+  await fs.writeFile(path.join(liveCodexHome, "auth.json"), createCodexApiAuth());
   await atomicWriteJson(path.join(dataDir, "settings.json"), {
     codexHome: liveCodexHome,
     codexActiveBackup: backupDir,

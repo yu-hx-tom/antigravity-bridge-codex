@@ -29,7 +29,7 @@ export function toPortablePath(value) {
 }
 
 export function tomlString(value) {
-  return `"${String(value).replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+  return JSON.stringify(String(value));
 }
 
 export function createProxyConfig({ port, authDir, clientKey, managementKey, defaultModel = "gemini-3.7-flash-high" }) {
@@ -272,42 +272,111 @@ ${codexProvider({ port, bearerToken, tokenCommandPath })}
 `;
 }
 
+// Locate complete TOML statements without reserializing the user's comments or values.
+// Brackets inside strings/arrays are not table headers.
+function tomlStatements(text) {
+  const statements = [];
+  let offset = 0;
+  let start = null;
+  let quote = "";
+  let depth = 0;
+  for (const line of text.match(/[^\n]*\n|[^\n]+$/g) || []) {
+    if (start === null && line.trim() && !line.trimStart().startsWith("#")) start = offset;
+    for (let index = 0; index < line.length; index++) {
+      const char = line[index];
+      if (quote) {
+        if (quote.startsWith('"') && char === "\\") { index++; continue; }
+        if (line.startsWith(quote, index)) {
+          const width = quote.length;
+          index += width - 1;
+          if (width === 3) {
+            while (line[index + 1] === char) index++;
+          }
+          quote = "";
+        }
+      } else if (char === "#") {
+        break;
+      } else if (char === '"' || char === "'") {
+        quote = line.startsWith(char.repeat(3), index) ? char.repeat(3) : char;
+        index += quote.length - 1;
+      } else if (char === "[" || char === "{") {
+        depth++;
+      } else if (char === "]" || char === "}") {
+        if (--depth < 0) throw new Error("Codex TOML contains an unbalanced value");
+      }
+    }
+    offset += line.length;
+    if (quote.length === 1) throw new Error("Codex TOML contains an unterminated string");
+    if (!quote && depth === 0 && start !== null) {
+      statements.push({ start, end: offset, text: text.slice(start, offset) });
+      start = null;
+    }
+  }
+  if (quote || depth !== 0) throw new Error("Codex TOML contains an unterminated value");
+  return statements;
+}
+
 export function createActiveCodexConfig(originalToml, { port, model, catalogPath, bearerToken, tokenCommandPath }) {
   const providerBlock = `[model_providers.antigravity_local]
 ${codexProvider({ port, bearerToken, tokenCommandPath })}`;
 
   let text = String(originalToml || "").replace(/\r\n/g, "\n");
-  if (/^\s*model_provider\s*=/m.test(text)) {
-    text = text.replace(/^\s*model_provider\s*=.*$/m, 'model_provider = "antigravity_local"');
-  } else {
-    text = `model_provider = "antigravity_local"\n${text}`;
+  const values = {
+    model_provider: "antigravity_local",
+    model,
+    model_catalog_json: toPortablePath(catalogPath),
+  };
+  const statements = tomlStatements(text);
+  const edits = [];
+  const assigned = new Set();
+  let section = "";
+  let providerStart = null;
+  let windowsHeader = null;
+  let hasSandbox = false;
+  for (const statement of statements) {
+    if (statement.text.trimStart().startsWith("[")) {
+      if (providerStart !== null) {
+        edits.push({ start: providerStart, end: statement.start, value: "" });
+        providerStart = null;
+      }
+      const header = statement.text.match(/^[ \t]*\[([^\n]+?)\][ \t]*(?:#.*)?\n?$/)?.[1];
+      section = header?.split(".").map(key => key.trim().replace(/^(["'])(.*)\1$/, "$2")).join(".") || "other";
+      if (section === "model_providers.antigravity_local") providerStart = statement.start;
+      if (section === "windows") windowsHeader = statement;
+      continue;
+    }
+    if (!section) {
+      const key = statement.text.match(/^[ \t]*(?:["']?)(model_provider|model|model_catalog_json)(?:["']?)[ \t]*=/)?.[1];
+      if (key) {
+        if (assigned.has(key)) throw new Error(`Codex TOML contains a duplicate routing key: ${key}`);
+        edits.push({ start: statement.start, end: statement.end, value: `${key} = ${tomlString(values[key])}\n` });
+        assigned.add(key);
+      }
+    }
+    if (section === "windows" && /^[ \t]*["']?sandbox["']?[ \t]*=/.test(statement.text)) hasSandbox = true;
   }
-
-  if (/^\s*model\s*=/m.test(text)) {
-    text = text.replace(/^\s*model\s*=.*$/m, `model = ${tomlString(model)}`);
-  } else {
-    text = `model = ${tomlString(model)}\n${text}`;
+  if (providerStart !== null) edits.push({ start: providerStart, end: text.length, value: "" });
+  if (windowsHeader && !hasSandbox) {
+    edits.push({ start: windowsHeader.end, end: windowsHeader.end, value: '\nsandbox = "unelevated"\n' });
   }
-
-  if (/^\s*model_catalog_json\s*=/m.test(text)) {
-    text = text.replace(/^\s*model_catalog_json\s*=.*$/m, `model_catalog_json = ${tomlString(toPortablePath(catalogPath))}`);
-  } else {
-    text = `model_catalog_json = ${tomlString(toPortablePath(catalogPath))}\n${text}`;
+  for (const edit of edits.sort((a, b) => b.start - a.start || b.end - a.end)) {
+    text = text.slice(0, edit.start) + edit.value + text.slice(edit.end);
   }
-
-  text = text.replace(/\[model_providers\.antigravity_local\][\s\S]*?(?=\n\[|$)/g, "").trimEnd();
-  text = `${text}\n\n${providerBlock}\n`;
-
-  if (/\[windows\][\s\S]*?sandbox\s*=/m.test(text)) {
-    text = text.replace(/(\[windows\][\s\S]*?sandbox\s*=\s*)"[^"]*"/m, '$1"unelevated"');
-  } else {
-    text = `${text}\n[windows]\nsandbox = "unelevated"\n`;
-  }
+  const missing = Object.entries(values).filter(([key]) => !assigned.has(key))
+    .map(([key, value]) => `${key} = ${tomlString(value)}\n`).join("");
+  text = `${missing}${text.trimEnd()}\n\n${providerBlock}\n`;
+  if (!windowsHeader) text += '\n[windows]\nsandbox = "unelevated"\n';
 
   return `${text.trim()}\n`;
 }
 
-export function chooseDefaultModel(models) {
+export function chooseDefaultModel(models, requestedModel = "") {
+  const requested = cleanText(requestedModel);
+  if (requested) {
+    const selected = models.find((model) => model.id === requested);
+    if (!selected) throw new Error(`所选模型不可用：${requested}`);
+    return selected.id;
+  }
   const preferred = [
     "gemini-3.7-flash-high",
     "gemini-3.7-flash",

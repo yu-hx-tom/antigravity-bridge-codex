@@ -5,6 +5,8 @@ cd /d "%~dp0"
 
 where node >nul 2>&1
 if errorlevel 1 goto no_node
+node -e "if (Number(process.versions.node.split('.')[0]) < 24) process.exit(1); new (require('node:sqlite').DatabaseSync)(':memory:').close();" >nul 2>&1
+if errorlevel 1 goto no_node
 
 if not defined BRIDGE_DATA_DIR set "BRIDGE_DATA_DIR=%LOCALAPPDATA%\AntigravityCodexBridge"
 if not exist "%BRIDGE_DATA_DIR%" mkdir "%BRIDGE_DATA_DIR%" >nul 2>&1
@@ -30,8 +32,8 @@ if errorlevel 1 goto start_failed
 exit /b 0
 
 :no_node
-echo [错误] 未找到 Node.js 18 或更高版本。
-echo 请安装 Node.js 后重新双击本文件。
+echo [错误] 需要 Node.js 24 或更高版本，并启用内置 SQLite。
+echo 请安装 Node.js 24 LTS 后重新双击本文件。
 pause
 exit /b 1
 

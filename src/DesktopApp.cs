@@ -565,6 +565,9 @@ namespace AntigravityDesktopClient
         private string appDir;
         private string bridgeKey = "";
         private string apiUrl = "http://127.0.0.1:8787/";
+        private string backendStartupError = "";
+        private bool reusingBackendServer = false;
+        private bool isSavingSettings = false;
         private DispatcherTimer refreshTimer;
         private System.Windows.Forms.NotifyIcon trayIcon;
         private JavaScriptSerializer jsonSerializer = new JavaScriptSerializer();
@@ -732,6 +735,14 @@ namespace AntigravityDesktopClient
         {
             isSilentStart = isSilent;
             appDir = AppDomain.CurrentDomain.BaseDirectory;
+            string configuredPort = Environment.GetEnvironmentVariable("BRIDGE_PORT");
+            if (!string.IsNullOrWhiteSpace(configuredPort)
+                && (!int.TryParse(configuredPort, out proxyPort) || proxyPort < 1 || proxyPort > 65535))
+            {
+                proxyPort = 8787;
+                backendStartupError = "BRIDGE_PORT 必须是 1 到 65535 之间的整数";
+            }
+            apiUrl = "http://127.0.0.1:" + proxyPort + "/";
             LoadUiPreferences();
             InitializeComponent();
             InitializeTrayAndIcon();
@@ -1015,7 +1026,7 @@ namespace AntigravityDesktopClient
                 Fill = new SolidColorBrush(ColGreen),
                 Margin = new Thickness(0, 0, 8, 0)
             };
-            txtTopStatus = new TextBlock { Text = "核心服务在线 (127.0.0.1:8787)", FontSize = 12.5, Foreground = new SolidColorBrush(ColTextMuted), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 14, 0) };
+            txtTopStatus = new TextBlock { Text = "等待本地服务连接 (127.0.0.1:" + proxyPort + ")", FontSize = 12.5, Foreground = new SolidColorBrush(ColTextMuted), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 14, 0) };
 
             btnToggleTheme = CreateButton(isDarkMode ? "☀️ 浅色" : "🌙 深色", ColCardMuted, new SolidColorBrush(ColTextMain), 11.5);
             btnToggleTheme.Padding = new Thickness(12, 6, 12, 6);
@@ -1464,13 +1475,14 @@ namespace AntigravityDesktopClient
             portGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(100) });
             portGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            TextBlock lblPort = new TextBlock { Text = "本地代理端口：", FontSize = 12, Foreground = new SolidColorBrush(ColTextMain), VerticalAlignment = VerticalAlignment.Center };
+            TextBlock lblPort = new TextBlock { Text = "Bridge 服务端口：", FontSize = 12, Foreground = new SolidColorBrush(ColTextMain), VerticalAlignment = VerticalAlignment.Center };
             Grid.SetColumn(lblPort, 0);
             portGrid.Children.Add(lblPort);
 
             txtSettingsPort = new TextBox
             {
                 Text = proxyPort.ToString(),
+                IsReadOnly = true,
                 FontSize = 12,
                 FontWeight = FontWeights.SemiBold,
                 Padding = new Thickness(8, 4, 8, 4),
@@ -1483,14 +1495,14 @@ namespace AntigravityDesktopClient
             Grid.SetColumn(txtSettingsPort, 1);
             portGrid.Children.Add(txtSettingsPort);
 
-            TextBlock lblPortHint = new TextBlock { Text = " (默认 8787)", FontSize = 11, Foreground = new SolidColorBrush(ColTextMuted), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
+            TextBlock lblPortHint = new TextBlock { Text = "由 BRIDGE_PORT 设置；重启生效", FontSize = 11, TextWrapping = TextWrapping.Wrap, Foreground = new SolidColorBrush(ColTextMuted), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
             Grid.SetColumn(lblPortHint, 2);
             portGrid.Children.Add(lblPortHint);
             modalSp.Children.Add(portGrid);
 
             // Group 3: Custom Codex Path
             modalSp.Children.Add(new TextBlock { Text = "🛡️ Codex 目录配置", FontWeight = FontWeights.Bold, FontSize = 12.5, Foreground = new SolidColorBrush(ColPrimary), Margin = new Thickness(0, 4, 0, 6) });
-            modalSp.Children.Add(new TextBlock { Text = "Codex 安装与数据路径（留空则自动检测）：", FontSize = 11, Foreground = new SolidColorBrush(ColTextMuted), Margin = new Thickness(4, 0, 0, 4) });
+            modalSp.Children.Add(new TextBlock { Text = "Codex Home 数据目录（不是安装目录；留空保留当前设置）：", FontSize = 11, Foreground = new SolidColorBrush(ColTextMuted), Margin = new Thickness(4, 0, 0, 4) });
 
             Grid pathGrid = new Grid { Margin = new Thickness(4, 0, 0, 18) };
             pathGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -1516,7 +1528,7 @@ namespace AntigravityDesktopClient
             btnBrowse.Click += (s, e) =>
             {
                 var dlg = new System.Windows.Forms.FolderBrowserDialog();
-                dlg.Description = "选择 Codex 安装或数据目录";
+                dlg.Description = "选择存放 config.toml 的 Codex Home 数据目录，不是程序安装目录";
                 if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK)
                 {
                     txtSettingsCodexPath.Text = dlg.SelectedPath;
@@ -1727,10 +1739,17 @@ namespace AntigravityDesktopClient
             catch { }
         }
 
+        private string GetBridgeDataDirectory()
+        {
+            string configured = Environment.GetEnvironmentVariable("BRIDGE_DATA_DIR");
+            return string.IsNullOrWhiteSpace(configured)
+                ? System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AntigravityCodexBridge")
+                : System.IO.Path.GetFullPath(System.IO.Path.Combine(appDir, configured));
+        }
+
         private string GetUiPreferencePath()
         {
-            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            string dir = System.IO.Path.Combine(localAppData, "AntigravityCodexBridge");
+            string dir = GetBridgeDataDirectory();
             if (!Directory.Exists(dir))
             {
                 try { Directory.CreateDirectory(dir); } catch { }
@@ -1757,15 +1776,6 @@ namespace AntigravityDesktopClient
                         if (dict.ContainsKey("closeAction"))
                         {
                             closeAction = dict["closeAction"].ToString().ToLower();
-                        }
-                        if (dict.ContainsKey("proxyPort"))
-                        {
-                            int p;
-                            if (int.TryParse(dict["proxyPort"].ToString(), out p) && p > 0 && p <= 65535) proxyPort = p;
-                        }
-                        if (dict.ContainsKey("customCodexPath"))
-                        {
-                            customCodexPath = dict["customCodexPath"].ToString();
                         }
                         if (dict.ContainsKey("startMinimized"))
                         {
@@ -1809,8 +1819,6 @@ namespace AntigravityDesktopClient
                 dict["startMinimized"] = startMinimized;
                 dict["minimizeOnCodexLaunch"] = minimizeOnCodexLaunch;
                 dict["closeAction"] = closeAction;
-                dict["proxyPort"] = proxyPort;
-                dict["customCodexPath"] = customCodexPath;
                 dict["showFloatingHud"] = showFloatingHud;
                 dict["floatingHudX"] = (floatingHud != null) ? floatingHud.Left : floatingHudX;
                 dict["floatingHudY"] = (floatingHud != null) ? floatingHud.Top : floatingHudY;
@@ -1869,51 +1877,52 @@ namespace AntigravityDesktopClient
 
         private void SaveSettingsFromModal()
         {
-            autoStartBoot = chkSettingsAutoStart != null && chkSettingsAutoStart.IsChecked == true;
-            startMinimized = chkSettingsStartMinimized != null && chkSettingsStartMinimized.IsChecked == true;
-            minimizeOnCodexLaunch = chkSettingsMinimizeOnLaunch == null || chkSettingsMinimizeOnLaunch.IsChecked == true;
-            closeAction = (rbSettingsCloseExit != null && rbSettingsCloseExit.IsChecked == true) ? "exit" : "tray";
-
+            if (isSavingSettings) return;
+            bool newAutoStart = chkSettingsAutoStart != null && chkSettingsAutoStart.IsChecked == true;
+            bool newStartMinimized = chkSettingsStartMinimized != null && chkSettingsStartMinimized.IsChecked == true;
+            bool newMinimizeOnLaunch = chkSettingsMinimizeOnLaunch == null || chkSettingsMinimizeOnLaunch.IsChecked == true;
+            string newCloseAction = (rbSettingsCloseExit != null && rbSettingsCloseExit.IsChecked == true) ? "exit" : "tray";
             bool newFloatingHud = chkSettingsFloatingHud != null && chkSettingsFloatingHud.IsChecked == true;
-            if (newFloatingHud != showFloatingHud)
-            {
-                ToggleFloatingHud(newFloatingHud);
-            }
+            string requestedHome = txtSettingsCodexPath != null ? txtSettingsCodexPath.Text.Trim() : "";
+            var body = new Dictionary<string, object>();
+            if (!string.IsNullOrEmpty(requestedHome)) body["codexHome"] = requestedHome;
+            string json = jsonSerializer.Serialize(body);
+            isSavingSettings = true;
+            ShowToast("正在确认并保存设置...");
 
-            if (txtSettingsPort != null)
+            ThreadPool.QueueUserWorkItem((state) =>
             {
-                int p;
-                if (int.TryParse(txtSettingsPort.Text.Trim(), out p) && p > 0 && p <= 65535)
+                try
                 {
-                    proxyPort = p;
-                }
-            }
-
-            if (txtSettingsCodexPath != null)
-            {
-                customCodexPath = txtSettingsCodexPath.Text.Trim();
-            }
-
-            SetRegistryAutoStart(autoStartBoot, startMinimized);
-            SaveUiPreferences();
-
-            if (isCoreRunning && !string.IsNullOrEmpty(customCodexPath))
-            {
-                ThreadPool.QueueUserWorkItem((state) =>
-                {
-                    try
+                    string response = SendApiRequest("PUT", "api/settings", json);
+                    var result = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(response);
+                    var settings = result != null && result.ContainsKey("settings") ? result["settings"] as Dictionary<string, object> : null;
+                    if (settings == null || !settings.ContainsKey("codexHome")) throw new Exception("后台未确认 Codex Home 设置");
+                    string confirmedHome = Convert.ToString(settings["codexHome"]);
+                    Dispatcher.Invoke((Action)delegate
                     {
-                        var body = new Dictionary<string, object>();
-                        body["codexHome"] = customCodexPath;
-                        string json = jsonSerializer.Serialize(body);
-                        SendApiPost("api/settings", json);
-                    }
-                    catch { }
-                });
-            }
-
-            CloseSettingsModal();
-            ShowToast("⚙️ 偏好设置已成功保存");
+                        customCodexPath = confirmedHome;
+                        autoStartBoot = newAutoStart;
+                        startMinimized = newStartMinimized;
+                        minimizeOnCodexLaunch = newMinimizeOnLaunch;
+                        closeAction = newCloseAction;
+                        if (newFloatingHud != showFloatingHud) ToggleFloatingHud(newFloatingHud);
+                        SetRegistryAutoStart(autoStartBoot, startMinimized);
+                        SaveUiPreferences();
+                        isSavingSettings = false;
+                        CloseSettingsModal();
+                        ShowToast("⚙️ 设置已保存，后台已确认");
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Dispatcher.Invoke((Action)delegate
+                    {
+                        isSavingSettings = false;
+                        ShowToast("⚠️ 保存失败: " + ex.Message);
+                    });
+                }
+            });
         }
 
         private void CheckForUpdates(bool silentIfLatest = false)
@@ -2101,10 +2110,9 @@ namespace AntigravityDesktopClient
 
         private string GetStateFilePath()
         {
-            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            string appDir = System.IO.Path.Combine(localAppData, "AntigravityCodexBridge");
-            if (!Directory.Exists(appDir)) Directory.CreateDirectory(appDir);
-            return System.IO.Path.Combine(appDir, "tray_state.flag");
+            string dataDir = GetBridgeDataDirectory();
+            if (!Directory.Exists(dataDir)) Directory.CreateDirectory(dataDir);
+            return System.IO.Path.Combine(dataDir, "tray_state.flag");
         }
 
         private bool CheckHasShownTrayTipPersisted()
@@ -2179,7 +2187,7 @@ namespace AntigravityDesktopClient
             {
                 try
                 {
-                    SendApiPost("api/codex/restore", "{\"skipIfInactive\":true}", 8000);
+                    if (!reusingBackendServer) SendApiPost("api/codex/restore", "{\"skipIfInactive\":true}", 8000);
                 }
                 catch { }
 
@@ -2210,24 +2218,19 @@ namespace AntigravityDesktopClient
             });
         }
 
-        private void CleanupStaleBackendProcesses()
+        private static bool IsMatchingBackend(string response, string dataDirectory)
         {
             try
             {
-                ProcessStartInfo psi = new ProcessStartInfo
-                {
-                    FileName = "powershell.exe",
-                    Arguments = "-NoProfile -Command \"Get-NetTCPConnection -LocalPort 8787 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue } ; Get-Process node -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*server.mjs*' } | Stop-Process -Force -ErrorAction SilentlyContinue\"",
-                    CreateNoWindow = true,
-                    UseShellExecute = false,
-                    WindowStyle = ProcessWindowStyle.Hidden
-                };
-                using (Process p = Process.Start(psi))
-                {
-                    p.WaitForExit(1500);
-                }
+                var data = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(response);
+                var app = data != null && data.ContainsKey("app") ? data["app"] as Dictionary<string, object> : null;
+                var paths = data != null && data.ContainsKey("paths") ? data["paths"] as Dictionary<string, object> : null;
+                return app != null && app.ContainsKey("name") && Convert.ToString(app["name"]) == "Antigravity Codex Bridge"
+                    && paths != null && paths.ContainsKey("dataDir")
+                    && string.Equals(System.IO.Path.GetFullPath(Convert.ToString(paths["dataDir"])).TrimEnd('\\', '/'),
+                        System.IO.Path.GetFullPath(dataDirectory).TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase);
             }
-            catch { }
+            catch { return false; }
         }
 
         private string FindNodeExecutablePath()
@@ -2253,8 +2256,23 @@ namespace AntigravityDesktopClient
         {
             try
             {
-                CleanupStaleBackendProcesses();
-                Thread.Sleep(200);
+                if (!string.IsNullOrEmpty(backendStartupError)) throw new Exception(backendStartupError);
+                foreach (IPEndPoint listener in System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners())
+                {
+                    if (listener.Port != proxyPort || !(IPAddress.Loopback.Equals(listener.Address)
+                        || IPAddress.Any.Equals(listener.Address) || IPAddress.IPv6Any.Equals(listener.Address))) continue;
+                    bool matches = false;
+                    LoadBridgeKey();
+                    if (!string.IsNullOrEmpty(bridgeKey))
+                    {
+                        try { matches = IsMatchingBackend(SendApiGet("api/dashboard", 3000), GetBridgeDataDirectory()); }
+                        catch { }
+                    }
+                    if (!matches) throw new Exception("端口 " + proxyPort + " 已被占用，且不是当前数据目录的已验证 Bridge；请关闭占用程序或设置 BRIDGE_PORT 后重启。");
+                    reusingBackendServer = true;
+                    ShowToast("已连接现有 Bridge；退出窗口不会停止共享服务");
+                    return;
+                }
 
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = FindNodeExecutablePath();
@@ -2269,7 +2287,9 @@ namespace AntigravityDesktopClient
             }
             catch (Exception ex)
             {
-                txtTopStatus.Text = "启动服务失败: " + ex.Message;
+                backendStartupError = "启动服务失败: " + ex.Message;
+                txtTopStatus.Text = backendStartupError;
+                ShowToast(backendStartupError);
             }
         }
 
@@ -2277,8 +2297,7 @@ namespace AntigravityDesktopClient
         {
             try
             {
-                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                string settingsPath = System.IO.Path.Combine(localAppData, "AntigravityCodexBridge", "settings.json");
+                string settingsPath = System.IO.Path.Combine(GetBridgeDataDirectory(), "settings.json");
                 if (File.Exists(settingsPath))
                 {
                     string content = File.ReadAllText(settingsPath);
@@ -2323,6 +2342,7 @@ namespace AntigravityDesktopClient
 
         private string SendApiGet(string endpoint, int timeoutMs = 5000)
         {
+            if (!string.IsNullOrEmpty(backendStartupError)) throw new Exception(backendStartupError);
             if (string.IsNullOrEmpty(bridgeKey)) LoadBridgeKey();
             HttpWebRequest req = (HttpWebRequest)WebRequest.Create(apiUrl + endpoint.TrimStart('/'));
             req.Method = "GET";
@@ -2360,9 +2380,15 @@ namespace AntigravityDesktopClient
 
         private string SendApiPost(string endpoint, string jsonBody = "{}", int timeoutMs = 15000)
         {
+            return SendApiRequest("POST", endpoint, jsonBody, timeoutMs);
+        }
+
+        private string SendApiRequest(string method, string endpoint, string jsonBody = "{}", int timeoutMs = 15000)
+        {
+            if (!string.IsNullOrEmpty(backendStartupError)) throw new Exception(backendStartupError);
             if (string.IsNullOrEmpty(bridgeKey)) LoadBridgeKey();
             HttpWebRequest req = (HttpWebRequest)WebRequest.Create(apiUrl + endpoint.TrimStart('/'));
-            req.Method = "POST";
+            req.Method = method;
             req.ContentType = "application/json";
             req.Timeout = timeoutMs;
             req.ReadWriteTimeout = timeoutMs;
@@ -2396,13 +2422,14 @@ namespace AntigravityDesktopClient
                     }
                 }
                 string message = ExtractApiError(body);
-                if (string.IsNullOrWhiteSpace(message)) message = string.Format("API POST 请求失败 (HTTP {0})", statusCode);
+                if (string.IsNullOrWhiteSpace(message)) message = string.Format("API {0} 请求失败 (HTTP {1})", method, statusCode);
                 throw new ApiRequestException(message, statusCode, body, webEx);
             }
         }
 
         private void FetchDashboardData()
         {
+            if (!string.IsNullOrEmpty(backendStartupError)) return;
             ThreadPool.QueueUserWorkItem((state) =>
             {
                 try
@@ -2432,7 +2459,7 @@ namespace AntigravityDesktopClient
             isCoreRunning = isOnline;
 
             dotTopStatus.Fill = isOnline ? new SolidColorBrush(ColGreen) : new SolidColorBrush(ColRed);
-            txtTopStatus.Text = isOnline ? "核心服务在线 (127.0.0.1:8787)" : "核心服务离线";
+            txtTopStatus.Text = isOnline ? "核心服务在线 (127.0.0.1:" + proxyPort + ")" : "核心服务离线";
             btnToggleCore.Content = isOnline ? "停止服务" : "启动服务";
             txtMetricCore.Text = isOnline ? "ON" : "OFF";
             txtMetricCore.Foreground = isOnline ? new SolidColorBrush(ColGreen) : new SolidColorBrush(ColRed);
@@ -2462,6 +2489,7 @@ namespace AntigravityDesktopClient
 
             if (settings != null)
             {
+                if (settings.ContainsKey("codexHome")) customCodexPath = Convert.ToString(settings["codexHome"]);
                 if (settings.ContainsKey("autoRoundRobin"))
                 {
                     autoRoundRobin = Convert.ToBoolean(settings["autoRoundRobin"]);
@@ -4106,7 +4134,7 @@ namespace AntigravityDesktopClient
                     error = "手动端口必须是 1024～65535 之间的整数";
                     return false;
                 }
-                if (port == 8787 || port == 8317 || port == 19090)
+                if (port == proxyPort || port == 8317 || port == 19090)
                 {
                     error = string.Format("端口 {0} 已被 Bridge 或 Mihomo 保留", port);
                     return false;
@@ -6019,6 +6047,16 @@ namespace AntigravityDesktopClient
             dlg.ShowDialog();
         }
 
+        private static string SerializeOAuthRequest(int proxyPort, string proxyName)
+        {
+            return new JavaScriptSerializer().Serialize(new Dictionary<string, object>
+            {
+                { "launchBrowser", true },
+                { "proxyPort", proxyPort },
+                { "proxyName", proxyName }
+            });
+        }
+
         private void StartOAuthLogin(int proxyPort = 7892, string proxyName = "专属静态ISP")
         {
             isOAuthPolling = true;
@@ -6026,7 +6064,7 @@ namespace AntigravityDesktopClient
             {
                 try
                 {
-                    string reqBody = string.Format("{{\"launchBrowser\":true,\"proxyPort\":{0},\"proxyName\":\"{1}\"}}", proxyPort, proxyName);
+                    string reqBody = SerializeOAuthRequest(proxyPort, proxyName);
                     string res = SendApiPost("api/oauth/start", reqBody);
                     var dict = jsonSerializer.Deserialize<Dictionary<string, object>>(res);
                     if (dict != null && dict.ContainsKey("url"))
@@ -6081,6 +6119,13 @@ namespace AntigravityDesktopClient
                             }
                             else if (st == "error")
                             {
+                                string errorMessage = dict.ContainsKey("error") && dict["error"] != null
+                                    ? dict["error"].ToString() : "OAuth 登录失败，请在账号列表中检查登录与出口绑定状态";
+                                Dispatcher.Invoke((Action)delegate
+                                {
+                                    FetchDashboardData();
+                                    MessageBox.Show(errorMessage, "Google 账号登录需要确认", MessageBoxButton.OK, MessageBoxImage.Warning);
+                                });
                                 break;
                             }
                         }

@@ -9,7 +9,10 @@ import process from "node:process";
 import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { StringDecoder } from "node:string_decoder";
+import { pipeline } from "node:stream/promises";
 import {
+  COMMON_MODEL_ALIASES,
   chooseDefaultModel,
   createActiveCodexConfig,
   createCodexApiAuth,
@@ -27,11 +30,12 @@ import {
   atomicWriteJson,
   createSnapshot,
   hashFile,
+  sha256,
   restoreSnapshot,
   updateSnapshotState,
   verifySnapshot,
 } from "./transaction.mjs";
-import { cleanForeignReasoningItems, readHistoryInventory, syncThreadProvider } from "./history.mjs";
+import { readHistoryInventory } from "./history.mjs";
 import { friendlyProxyError, modelCapabilities } from "./protocol.mjs";
 import {
   identifyCountry,
@@ -39,7 +43,7 @@ import {
   parseCustomNodesList,
   isValidWorkingNode,
   parseSubscriptionDocument,
-  scanLocalClashProfiles,
+  findLocalRawProfileContent,
   scanLocalSubscriptionUrls,
   pickRecommendedNodes,
   buildPlanFromSelectedNodes,
@@ -59,7 +63,7 @@ const execFileAsync = promisify(execFile);
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(ROOT, "public");
 const CLIPROXY_LOCK_PATH = path.join(ROOT, "cliproxy.lock.json");
-const APP_VERSION = "0.5.0";
+const APP_VERSION = "0.5.1";
 const UI_HOST = "127.0.0.1";
 const UI_PORT = Number(process.env.BRIDGE_PORT || 8787);
 const MIHOMO_CONTROLLER_PORT = 19090;
@@ -225,8 +229,13 @@ async function writeJson(filePath, value) {
   await atomicWriteJson(filePath, value);
 }
 
-async function saveSettings() {
-  await writeJson(SETTINGS_PATH, runtime.settings);
+let settingsWriteOperation = Promise.resolve();
+
+function saveSettings() {
+  const snapshot = JSON.parse(JSON.stringify(runtime.settings));
+  const pending = settingsWriteOperation.then(() => writeJson(SETTINGS_PATH, snapshot));
+  settingsWriteOperation = pending.catch(() => {});
+  return pending;
 }
 
 export function shouldMigrateLegacyBackend({ mihomoInstalled = false, backend = "", backendChoiceVersion = 0, activationState = "" } = {}) {
@@ -381,6 +390,9 @@ function validateSettings(input) {
   if (input.codexHome !== undefined) {
     const value = String(input.codexHome).trim();
     if (!path.isAbsolute(value)) throw new Error("Codex Home 必须是绝对路径");
+    if (runtime.settings.codexActiveBackup && path.resolve(value) !== liveCodexHomePath()) {
+      throw new Error("请先恢复当前 Codex 配置，再修改 Codex Home");
+    }
     next.codexHome = path.resolve(value);
   }
   if (input.quotaIntervalMinutes !== undefined) {
@@ -1147,6 +1159,13 @@ async function applyAccountRouting() {
 }
 
 const pendingOAuthStates = new Map();
+const OAUTH_SESSION_TTL_MS = 10 * 60_000;
+
+function pruneOAuthSessions(sessions, now) {
+  for (const [key, session] of sessions) {
+    if (now - session.createdAt >= OAUTH_SESSION_TTL_MS) sessions.delete(key);
+  }
+}
 
 function getClashConfigDir() {
   const appData = process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming");
@@ -1189,14 +1208,19 @@ async function detectActiveProxyPort() {
   return 7888;
 }
 
-export async function fetchSubscriptionText(url, userAgent = "ClashMeta/v1.18.0 (XiyouYun)") {
+export async function fetchSubscriptionText(url, userAgent = "ClashMeta/v1.18.0 (XiyouYun)", { followRedirects = true } = {}) {
   let directError = null;
   try {
     const response = await fetch(url, {
       headers: { "User-Agent": userAgent },
-      redirect: "follow",
+      redirect: followRedirects ? "follow" : "manual",
       signal: AbortSignal.timeout(12_000),
     });
+    if (!followRedirects && response.status >= 300 && response.status < 400) {
+      const error = new Error("账号订阅拒绝自动跳转，请确认服务商 API 地址");
+      error.code = "ERR_SUBSCRIPTION_REDIRECT";
+      throw error;
+    }
     if (response.ok) {
       const text = await response.text();
       if (!text.trim()) throw new Error("订阅响应为空");
@@ -1204,6 +1228,7 @@ export async function fetchSubscriptionText(url, userAgent = "ClashMeta/v1.18.0 
     }
     directError = new Error(`HTTP ${response.status} ${response.statusText}`);
   } catch (error) {
+    if (error.code === "ERR_SUBSCRIPTION_REDIRECT") throw error;
     directError = error;
   }
 
@@ -1213,7 +1238,7 @@ export async function fetchSubscriptionText(url, userAgent = "ClashMeta/v1.18.0 
       "--silent",
       "--show-error",
       "--fail",
-      "--location",
+      ...(followRedirects ? ["--location"] : []),
       "--max-time",
       "12",
       "--proxy",
@@ -1235,11 +1260,11 @@ export async function fetchSubscriptionText(url, userAgent = "ClashMeta/v1.18.0 
   }
 }
 
-async function fetchFirstValidSubscription(urls = []) {
+async function fetchFirstValidSubscription(urls = [], options = {}) {
   let lastError = null;
   for (const url of [...new Set(urls.filter(Boolean))]) {
     try {
-      const text = await fetchSubscriptionText(url);
+      const text = await fetchSubscriptionText(url, undefined, options);
       const document = parseSubscriptionDocument(text);
       if (document.nodes.length > 0) {
         return {
@@ -1258,16 +1283,17 @@ async function fetchFirstValidSubscription(urls = []) {
   return { url: "", text: "", parsedNodes: [] };
 }
 
-async function loadLocalSessionNodes() {
-  const profileNodes = scanLocalClashProfiles();
-  if (profileNodes.length > 0) {
-    return { parsedNodes: profileNodes, subscriptionUrl: "", source: "local-profile", sourceText: findLocalRawProfileContent() };
+export async function loadLocalSessionNodes({ readProfile = findLocalRawProfileContent, readSubscriptionUrls = scanLocalSubscriptionUrls, fetchSubscriptions = fetchFirstValidSubscription } = {}) {
+  const sourceText = readProfile();
+  if (sourceText) {
+    const document = parseSubscriptionDocument(sourceText);
+    return { parsedNodes: document.nodes, subscriptionUrl: "", source: "local-profile", sourceText: document.sourceText };
   }
 
-  const sessionUrls = scanLocalSubscriptionUrls();
+  const sessionUrls = readSubscriptionUrls();
   if (sessionUrls.length === 0) return { parsedNodes: [], subscriptionUrl: "", source: "none" };
   try {
-    const fetched = await fetchFirstValidSubscription(sessionUrls);
+    const fetched = await fetchSubscriptions(sessionUrls, { followRedirects: false });
     return { parsedNodes: fetched.parsedNodes, subscriptionUrl: fetched.url, source: "local-session", sourceText: fetched.text };
   } catch {
     return { parsedNodes: [], subscriptionUrl: "", source: "none" };
@@ -1521,26 +1547,46 @@ export async function pingNodesList(nodes = [], { scope = "auto", persist = fals
 }
 
 function normalizeApiBaseUrl(raw) {
-  let url = String(raw || "").trim();
-  if (!url) url = "https://xyapi.kilxs.cn/api/v1";
-  if (!/^https?:\/\//i.test(url)) url = "https://" + url;
-  url = url.replace(/\/+$/, "");
-  if (!url.endsWith("/api/v1")) {
-    url = url + "/api/v1";
+  let value = String(raw || "").trim() || "https://xyapi.kilxs.cn/api/v1";
+  if (!/^https?:\/\//i.test(value)) value = "https://" + value;
+  const url = new URL(value);
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new Error("服务商 API 地址必须是无凭据、查询参数和片段的 HTTP(S) 地址");
   }
-  return url;
+  const basePath = url.pathname.replace(/\/+$/, "");
+  url.pathname = basePath.endsWith("/api/v1") ? basePath : `${basePath}/api/v1`;
+  return url.toString().replace(/\/+$/, "");
 }
 
-async function loginAndFetchAccountSubscription({ apiBaseUrl, email, password }) {
+export function buildAccountSubscriptionUrls(apiBaseUrl, token) {
+  const normUrl = normalizeApiBaseUrl(apiBaseUrl);
+  const bases = new URL(normUrl).origin === "https://xyapi.kilxs.cn"
+    ? ["https://xysuburl.kilxs.cn/api/v1", normUrl]
+    : [normUrl];
+  return bases.flatMap((base) => ["secureSubscribe", "subscribe"].map((endpoint) => {
+    const url = new URL(`${base}/client/${endpoint}`);
+    url.searchParams.set("token", token);
+    if (endpoint === "subscribe") url.searchParams.set("flag", "clash");
+    return url.toString();
+  }));
+}
+
+export async function loginAndFetchAccountSubscription({ apiBaseUrl, email, password }, {
+  fetchImpl = fetch,
+  fetchSubscriptions = fetchFirstValidSubscription,
+  readLocalSession = loadLocalSessionNodes,
+  log = addLog,
+} = {}) {
   const normUrl = normalizeApiBaseUrl(apiBaseUrl);
   if (!email || !password) {
     throw new Error("请输入账号(邮箱)和密码");
   }
 
-  addLog("network", `正在通过官方 API (${normUrl}) 进行账号鉴权...`);
+  log("network", `正在通过官方 API (${normUrl}) 进行账号鉴权...`);
 
-  const loginResp = await fetch(`${normUrl}/passport/auth/login`, {
+  const loginResp = await fetchImpl(`${normUrl}/passport/auth/login`, {
     method: "POST",
+    redirect: "error",
     headers: {
       "Content-Type": "application/json",
       "User-Agent": "Dart/3.0 (dart:io)",
@@ -1568,9 +1614,9 @@ async function loginAndFetchAccountSubscription({ apiBaseUrl, email, password })
     if (!errMsg) errMsg = `登录失败 (HTTP ${loginResp.status})`;
 
     // 如果官方 API 限制重试或报错，自动使用本地西游云已登录的会话节点进行无缝兜底
-    const localSession = await loadLocalSessionNodes();
+    const localSession = await readLocalSession();
     if (localSession.parsedNodes.length > 0) {
-      addLog("network", `官方 API 提示 [${errMsg}]，已自动为您启用本地西游云已登录会话中的 ${localSession.parsedNodes.length} 个节点`, "warn");
+      log("network", `官方 API 提示 [${errMsg}]，已自动为您启用本地西游云已登录会话中的 ${localSession.parsedNodes.length} 个节点`, "warn");
       return {
         ok: true,
         token: "",
@@ -1586,30 +1632,27 @@ async function loginAndFetchAccountSubscription({ apiBaseUrl, email, password })
     throw new Error(errMsg);
   }
 
-  addLog("network", `账号登录成功，正在换取最新全量订阅配置...`);
+  log("network", `账号登录成功，正在换取最新全量订阅配置...`);
 
-  // 尝试多种常见的 V2Board 订阅格式与地址
-  const subUrls = [
-    `https://xysuburl.kilxs.cn/api/v1/client/secureSubscribe?token=${token}`,
-    `https://xysuburl.kilxs.cn/api/v1/client/subscribe?token=${token}&flag=clash`,
-    `${normUrl}/client/subscribe?token=${token}&flag=clash`,
-    `${normUrl}/client/secureSubscribe?token=${token}`,
-  ];
+  // 只有明确选择官方西游云 API 时才启用其已知的跨域订阅地址。
+  const subUrls = buildAccountSubscriptionUrls(normUrl, token);
 
   let fetchedSubscription = null;
   try {
-    fetchedSubscription = await fetchFirstValidSubscription(subUrls);
+    fetchedSubscription = await fetchSubscriptions(subUrls, { followRedirects: false });
   } catch {}
 
   // 如果云端拉取遇到防火墙，自动用本地已缓存的登录会话作为双保险补充
   let parsedNodes = fetchedSubscription?.parsedNodes || [];
   let subscriptionUrl = fetchedSubscription?.url || "";
+  let sourceText = fetchedSubscription?.text || "";
   if (parsedNodes.length === 0) {
-    const localSession = await loadLocalSessionNodes();
+    const localSession = await readLocalSession();
     if (localSession.parsedNodes.length > 0) {
       parsedNodes = localSession.parsedNodes;
       subscriptionUrl = localSession.subscriptionUrl;
-      addLog("network", `在线拉取受阻，已自动从本地客户端载入 ${parsedNodes.length} 个最新节点`);
+      sourceText = localSession.sourceText || "";
+      log("network", `在线拉取受阻，已自动从本地客户端载入 ${parsedNodes.length} 个最新节点`);
     }
   }
 
@@ -1624,7 +1667,7 @@ async function loginAndFetchAccountSubscription({ apiBaseUrl, email, password })
     apiBaseUrl: normUrl,
     email,
     parsedNodes,
-    sourceText: fetchedSubscription?.text || findLocalRawProfileContent(),
+    sourceText,
   };
 }
 
@@ -1647,7 +1690,7 @@ async function fetchSubscriptionCandidateNodes(forceUrl = null, forceCustomIsp =
   const acc = accountCreds || netSettings.accountSettings;
   if (acc?.subscriptionUrl) {
     try {
-      const sessionResult = await fetchFirstValidSubscription([acc.subscriptionUrl]);
+      const sessionResult = await fetchFirstValidSubscription([acc.subscriptionUrl], { followRedirects: false });
       parsedNodes = sessionResult.parsedNodes;
       await rememberMihomoSource(sessionResult.text, parsedNodes);
       addLog("network", `已通过保存的西游云会话更新 ${parsedNodes.length} 个节点`);
@@ -1692,7 +1735,7 @@ async function fetchSubscriptionCandidateNodes(forceUrl = null, forceCustomIsp =
       const localSession = await loadLocalSessionNodes();
       if (localSession.parsedNodes.length > 0) {
         parsedNodes = localSession.parsedNodes;
-        const localRaw = findLocalRawProfileContent();
+        const localRaw = localSession.sourceText;
         if (localRaw) await rememberMihomoSource(localRaw, parsedNodes);
         addLog("network", `已从本地 Clash/Follow 客户端配置文件中成功载入 ${parsedNodes.length} 个节点`);
       }
@@ -1830,7 +1873,7 @@ export function probeHttpThroughListener(proxyPort, target, timeoutMs = 4000) {
       host: "127.0.0.1",
       port: proxyPort,
       path: `http://${target.host}${target.path}`,
-      headers: { Host: target.host, "User-Agent": "Antigravity/0.5.0" },
+      headers: { Host: target.host, "User-Agent": `Antigravity/${APP_VERSION}` },
     }, (res) => {
       clearTimeout(timer);
       const elapsedMs = Date.now() - start;
@@ -2752,79 +2795,120 @@ async function launchSafeBrowser({ authUrl, proxyPort, nodeName }) {
   return { launched: true, browser: path.basename(browserPath), port: effectivePort };
 }
 
-async function startOAuth(options = {}) {
-  await startProxy();
-  const proxyPort = Number(options.proxyPort) || 0;
-  const proxyName = String(options.proxyName || "").trim();
+export async function startOAuth(options = {}, {
+  sessions = pendingOAuthStates, now = Date.now, ensureProxy = startProxy,
+  verifyEgress = requireVerifiedEgress, discoverProxyPort = detectActiveProxyPort,
+  readAccounts = getAccounts, requestProxy = proxyRequest,
+  openBrowser = launchSafeBrowser, log = addLog,
+} = {}) {
+  pruneOAuthSessions(sessions, now());
+  if ([...sessions.values()].some((session) => !session.result)) {
+    const error = new Error("已有 Google 登录正在进行，请先完成该登录；未完成的会话将在 10 分钟后过期");
+    error.status = 409;
+    throw error;
+  }
 
-  // 严格执行 Egress 门禁
-  const verified = await requireVerifiedEgress(proxyPort);
-  const effectivePort = verified.mode === "default" ? (proxyPort || await detectActiveProxyPort()) : verified.proxyPort;
-
-  const existingAccounts = await getAccounts(true).catch(() => []);
-  const payload = await proxyRequest("/antigravity-auth-url?is_webui=true", { management: true });
-  if (!payload.url || !payload.state) throw new Error("CLIProxyAPI 未返回 OAuth 地址");
-
-  if (payload.state) {
-    pendingOAuthStates.set(payload.state, {
-      proxyPort: effectivePort,
-      proxyName,
+  // ponytail: 全局串行登录；只有上游提供 state 对应的账号身份后才允许并发。
+  const reservation = Symbol("starting-oauth");
+  const pending = { createdAt: now() };
+  sessions.set(reservation, pending); // 必须在第一个 await 之前占位。
+  let state = "";
+  try {
+    await ensureProxy();
+    const proxyPort = Number(options.proxyPort) || 0;
+    const verified = await verifyEgress(proxyPort);
+    const effectivePort = verified.mode === "default" ? (proxyPort || await discoverProxyPort()) : verified.proxyPort;
+    const proxyName = String(verified.egress?.name || options.proxyName || "").trim();
+    const existingAccounts = await readAccounts(true);
+    const payload = await requestProxy("/antigravity-auth-url?is_webui=true", { management: true });
+    if (!payload.url || typeof payload.state !== "string" || !payload.state) throw new Error("CLIProxyAPI 未返回 OAuth 地址");
+    if (sessions.get(reservation) !== pending || now() - pending.createdAt >= OAUTH_SESSION_TTL_MS) {
+      throw new Error("Google 登录准备已超时，请重新发起登录");
+    }
+    state = payload.state;
+    Object.assign(pending, {
+      proxyPort: effectivePort, proxyName,
+      mode: verified.mode || "isolated",
+      egressId: verified.egress?.egressId || verified.egress?.fingerprint || "",
       existingAccountKeys: existingAccounts.flatMap(accountIdentityKeys),
-      createdAt: Date.now(),
     });
-  }
+    sessions.set(state, pending);
+    sessions.delete(reservation);
 
-  let browserResult = null;
-  if (options.launchBrowser) {
-    browserResult = await launchSafeBrowser({
-      authUrl: payload.url,
-      proxyPort,
-      nodeName: proxyName,
-    });
+    let browserResult = null;
+    if (options.launchBrowser) {
+      browserResult = await openBrowser({ authUrl: payload.url, proxyPort, nodeName: proxyName });
+    }
+    log("oauth", `已创建 Antigravity OAuth 登录会话${proxyName ? ` (指定节点: ${proxyName})` : ""}`);
+    return { url: payload.url, state, browser: browserResult };
+  } catch (error) {
+    if (sessions.get(reservation) === pending) sessions.delete(reservation);
+    if (state && sessions.get(state) === pending) sessions.delete(state);
+    throw error;
   }
-
-  addLog("oauth", `已创建 Antigravity OAuth 登录会话${proxyName ? ` (指定节点: ${proxyName})` : ""}`);
-  return { url: payload.url, state: payload.state, browser: browserResult };
 }
 
-async function oauthStatus(state) {
-  const payload = await proxyRequest(`/get-auth-status?state=${encodeURIComponent(state)}`, { management: true });
-  if (payload.status === "ok") {
-    runtime.accountCache.at = 0;
-    runtime.modelCache.at = 0;
+export async function oauthStatus(state, {
+  sessions = pendingOAuthStates, now = Date.now, runtimeState = runtime,
+  readAccounts = getAccounts, requestProxy = proxyRequest, verifyEgress = requireVerifiedEgress,
+  bindAccount = setAccountProxyUrl, persistSettings = saveSettings, log = addLog,
+} = {}) {
+  pruneOAuthSessions(sessions, now());
+  const pending = sessions.get(state);
+  if (!pending) return { status: "error", error: "Google 登录会话不存在或已过期，请重新发起登录" };
+  if (pending.result) return pending.result;
+  if (pending.pollPromise) return pending.pollPromise;
 
-    const pending = pendingOAuthStates.get(state);
-    if (pending && pending.proxyName) {
-      const accounts = await getAccounts(true);
-      if (accounts.length > 0) {
-        const existingKeys = new Set(pending.existingAccountKeys || []);
-        const target = accounts.find((account) => accountIdentityKeys(account).every((key) => !existingKeys.has(key)))
-          || [...accounts].sort((a, b) => Date.parse(b.lastRefresh || 0) - Date.parse(a.lastRefresh || 0))[0];
-        if (target) {
-          if (!runtime.settings.accountProxies) runtime.settings.accountProxies = {};
-          const matchedEgress = (runtime.egressPlan || []).find((item) => Number(item.port) === Number(pending.proxyPort));
-          runtime.settings.accountProxies[target.email || target.id] = {
-            egressId: matchedEgress?.egressId || matchedEgress?.fingerprint || "",
-            name: matchedEgress?.name || pending.proxyName,
-            port: Number(pending.proxyPort),
-            boundAt: new Date().toISOString(),
-          };
-          await saveSettings();
+  pending.pollPromise = (async () => {
+    const payload = await requestProxy(`/get-auth-status?state=${encodeURIComponent(state)}`, { management: true });
+    if (["wait", "pending"].includes(payload.status)) return payload;
+    if (payload.status !== "ok") return pending.result = {
+      ...payload, status: "error",
+      error: payload.error || payload.message || "上游登录会话已终止，请重新发起登录",
+    };
+    runtimeState.accountCache.at = 0;
+    runtimeState.modelCache.at = 0;
 
-          // 同步写入 auth json 文件中的 proxy_url，让 CLIProxyAPI 转发该账号请求时走专属端口
-          if (pending.proxyPort > 0) {
-            await setAccountProxyUrl(target, pending.proxyPort);
-          }
-
-          addLog("oauth", `账号 ${target.email || target.id} 已成功绑定节点: ${pending.proxyName} (出口端口 ${pending.proxyPort})`);
-        }
+    if (pending.mode === "isolated" || pending.proxyName) {
+      const accounts = await readAccounts(true);
+      const existingKeys = new Set(pending.existingAccountKeys);
+      const candidates = accounts.filter((account) => {
+        const keys = accountIdentityKeys(account);
+        return keys.length > 0 && keys.every((key) => !existingKeys.has(key));
+      });
+      if (candidates.length !== 1) {
+        return pending.result = {
+          status: "error",
+          error: "OAuth 已完成，但无法唯一识别本次登录账号；未更改任何出口绑定。重新授权的原绑定会保留，请在账号列表中手动确认或绑定出口。",
+        };
       }
-      pendingOAuthStates.delete(state);
+      const target = candidates[0];
+      const verified = await verifyEgress(pending.proxyPort);
+      const matchedEgress = verified.egress;
+      const currentEgressId = matchedEgress?.egressId || matchedEgress?.fingerprint || "";
+      if ((verified.mode || "isolated") !== pending.mode || currentEgressId !== pending.egressId) {
+        throw new Error("登录期间出口计划已改变，未自动绑定账号，请在账号列表中确认出口");
+      }
+      if (sessions.get(state) !== pending || now() - pending.createdAt >= OAUTH_SESSION_TTL_MS) {
+        throw new Error("Google 登录会话已过期，未自动绑定账号，请重新确认出口");
+      }
+      if (pending.proxyPort > 0) await bindAccount(target, pending.proxyPort);
+      if (!runtimeState.settings.accountProxies) runtimeState.settings.accountProxies = {};
+      runtimeState.settings.accountProxies[target.email || target.id || target.name] = {
+        egressId: currentEgressId,
+        name: matchedEgress?.name || pending.proxyName,
+        port: Number(pending.proxyPort),
+        boundAt: new Date(now()).toISOString(),
+      };
+      await persistSettings();
+      log("oauth", `账号 ${target.email || target.id} 已成功绑定节点: ${pending.proxyName} (出口端口 ${pending.proxyPort})`);
     }
-
-    addLog("oauth", "Google OAuth 登录完成");
-  }
-  return payload;
+    log("oauth", "Google OAuth 登录完成");
+    return pending.result = payload;
+  })().catch((error) => {
+    return pending.result = { status: "error", error: redact(error.message || "登录状态读取失败，请重新发起登录") };
+  }).finally(() => { pending.pollPromise = null; });
+  return pending.pollPromise;
 }
 
 async function backupIfChanged(filePath, nextContent) {
@@ -2864,7 +2948,7 @@ $settingsPath = ${powershellLiteral(SETTINGS_PATH)}
 $bridgeUrl = ${powershellLiteral(`http://${UI_HOST}:${UI_PORT}`)}
 $model = ${powershellLiteral(model)}
 if (-not (Test-Path -LiteralPath $settingsPath)) { throw 'Bridge settings were not found.' }
-$settings = Get-Content -Raw -LiteralPath $settingsPath | ConvertFrom-Json
+$settings = Get-Content -Raw -Encoding UTF8 -LiteralPath $settingsPath | ConvertFrom-Json
 $headers = @{ 'X-Bridge-Key' = $settings.uiKey }
 $body = @{ model = $model } | ConvertTo-Json
 
@@ -2932,13 +3016,28 @@ if errorlevel 1 (\r
   return { cmdPath: CODEX_LAUNCHER_PATH, ps1Path: CODEX_LAUNCHER_PS1_PATH };
 }
 
-async function prepareCodex(modelRequested = "") {
+let codexConfigOperation = Promise.resolve();
+
+// ponytail: one queue for the single configured Codex Home; never overlap apply/restore.
+function serializeCodexConfig(operation) {
+  const pending = codexConfigOperation.then(operation);
+  codexConfigOperation = pending.catch(() => {});
+  return pending;
+}
+
+function prepareCodex(modelRequested = "") {
+  return serializeCodexConfig(() => prepareCodexUnlocked(modelRequested));
+}
+
+async function prepareCodexUnlocked(modelRequested = "") {
   await startProxy();
   const accounts = await getAccounts(true);
   if (!accounts.some((account) => !account.disabled && !account.unavailable)) throw new Error("没有可用的 Antigravity 账号，请先完成 Google OAuth 登录");
   const models = await waitForModels();
   if (!models.length) throw new Error("代理没有返回可用模型，请刷新账号状态后重试");
-  const model = chooseDefaultModel(models, modelRequested || runtime.settings.defaultModel);
+  const savedModel = models.some((item) => item.id === runtime.settings.defaultModel)
+    ? runtime.settings.defaultModel : "";
+  const model = chooseDefaultModel(models, modelRequested || savedModel);
   const codexHome = codexHomePath();
   const profilePath = path.join(codexHome, "antigravity.config.toml");
   const configPath = path.join(codexHome, "config.toml");
@@ -2950,7 +3049,10 @@ async function prepareCodex(modelRequested = "") {
     catalogPath: CATALOG_PATH,
     bearerToken: runtime.settings.clientKey,
   });
-  const currentConfig = await fs.readFile(configPath, "utf8").catch(() => "");
+  const currentConfig = await fs.readFile(path.join(liveCodexHomePath(), "config.toml"), "utf8").catch((error) => {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  });
   const config = createActiveCodexConfig(currentConfig, {
     port: UI_PORT,
     model,
@@ -2995,41 +3097,43 @@ async function backupLiveCodex() {
   const existing = path.resolve(runtime.settings.codexActiveBackup || "");
   const backupRoot = path.resolve(ACTIVE_BACKUP_ROOT);
   const liveHome = liveCodexHomePath();
-  if (runtime.settings.codexActiveBackup
-    && existing.startsWith(`${backupRoot}${path.sep}`)
-    && fsSync.existsSync(path.join(existing, "manifest.json"))) {
-    try {
-      const manifest = await readJson(path.join(existing, "manifest.json"), null);
-      if (manifest && path.resolve(manifest.liveHome) === liveHome) {
-        await verifySnapshot(existing, manifest);
-        return existing;
-      }
-    } catch (err) {
-      addLog("codex", `检测到历史备份快照需自愈更新 (${err.message})，已自动重建新快照`, "warn");
-      runtime.settings.codexActiveBackup = "";
-      await saveSettings();
+  if (runtime.settings.codexActiveBackup) {
+    if (!existing.startsWith(`${backupRoot}${path.sep}`)) throw new Error("Codex 备份目录不合法，拒绝接管");
+    const manifest = await readJson(path.join(existing, "manifest.json"), null);
+    if (!manifest?.liveHome || path.resolve(manifest.liveHome) !== liveHome) {
+      throw new Error("当前 Codex 备份缺失或属于其他目录，请先完成恢复");
     }
+    await verifySnapshot(existing, manifest);
+    return existing;
   }
 
   const stamp = new Date().toISOString().replaceAll(":", "-").replaceAll(".", "-");
-  const backupDir = path.join(ACTIVE_BACKUP_ROOT, stamp);
-  try {
-    const manifest = await createSnapshot(liveHome, backupDir, ["config.toml", "auth.json"]);
-    await writeJson(path.join(backupDir, "manifest.json"), manifest);
-    await verifySnapshot(backupDir, manifest);
-    runtime.settings.codexActiveBackup = backupDir;
-    await saveSettings();
-    return backupDir;
-  } catch (snapErr) {
-    addLog("codex", `创建快照出现告警: ${snapErr.message}，已使用容灾快照继续接管`, "warn");
-    runtime.settings.codexActiveBackup = backupDir;
-    await saveSettings();
-    return backupDir;
-  }
+  const backupDir = path.join(ACTIVE_BACKUP_ROOT, `${stamp}-${crypto.randomBytes(4).toString("hex")}`);
+  const manifest = await createSnapshot(liveHome, backupDir, ["config.toml", "auth.json"]);
+  await writeJson(path.join(backupDir, "manifest.json"), manifest);
+  await verifySnapshot(backupDir, manifest);
+  runtime.settings.codexActiveBackup = backupDir;
+  await saveSettings();
+  return backupDir;
 }
 
-async function activateCodexConfig(modelRequested = "") {
-  const prepared = await prepareCodex(modelRequested);
+async function restoreCodexSnapshot(backupDir, manifest) {
+  const authEntry = manifest.files?.find((file) => file.name === "auth.json");
+  const authExisted = authEntry ? authEntry.existed : manifest.authExists;
+  const appliedAuth = manifest.applied?.["auth.json"];
+  const currentAuth = await hashFile(path.join(manifest.liveHome, "auth.json"));
+  // Never roll back credentials that Bridge did not write, or a later user login/refresh.
+  const expectedAuth = appliedAuth || sha256(createCodexApiAuth());
+  const preserveAuth = (authExisted && !appliedAuth) || (currentAuth !== null && currentAuth !== expectedAuth);
+  await restoreSnapshot(backupDir, manifest, { preserveFiles: preserveAuth ? ["auth.json"] : [] });
+}
+
+function activateCodexConfig(modelRequested = "") {
+  return serializeCodexConfig(() => activateCodexConfigUnlocked(modelRequested));
+}
+
+async function activateCodexConfigUnlocked(modelRequested = "") {
+  const prepared = await prepareCodexUnlocked(modelRequested);
   const liveHome = liveCodexHomePath();
   const backupPath = await backupLiveCodex();
   let manifest = await readJson(path.join(backupPath, "manifest.json"), null);
@@ -3049,17 +3153,16 @@ async function activateCodexConfig(modelRequested = "") {
 
   try {
     await applyFiles(filesToApply);
-    await syncThreadProvider(liveHome, "antigravity_local");
     manifest = await updateSnapshotState(backupPath, manifest, "active", {
       applied: {
+        ...manifest.applied,
         "config.toml": await hashFile(configPath),
         ...(hasExistingAuth ? {} : { "auth.json": await hashFile(authPath) }),
       },
     });
   } catch (error) {
     try {
-      await restoreSnapshot(backupPath, manifest);
-      await syncThreadProvider(liveHome, "openai");
+      await restoreCodexSnapshot(backupPath, manifest);
       await updateSnapshotState(backupPath, manifest, "failed-restored", { failure: error.message });
       runtime.settings.codexActiveBackup = "";
       await saveSettings();
@@ -3078,18 +3181,24 @@ async function activateCodexConfig(modelRequested = "") {
   };
 }
 
-async function switchCodexModel(modelRequested) {
+function switchCodexModel(modelRequested) {
+  return serializeCodexConfig(() => switchCodexModelUnlocked(modelRequested));
+}
+
+async function switchCodexModelUnlocked(modelRequested) {
   const targetModel = String(modelRequested || "").trim();
   if (!targetModel) throw new Error("请指定要切换的模型名称");
-  runtime.settings.defaultModel = targetModel;
-  await saveSettings();
-
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._:/+-]*$/.test(targetModel)) throw new Error("模型名称包含无效字符");
+  const activeBackup = runtime.settings.codexActiveBackup ? await backupLiveCodex() : "";
   const liveHome = liveCodexHomePath();
   const configPath = path.join(liveHome, "config.toml");
   if (fsSync.existsSync(configPath)) {
     let content = await fs.readFile(configPath, "utf8");
-    if (content.includes("model_provider")) {
-      content = content.replace(/^\s*model\s*=\s*"[^"]*"/m, `model = "${targetModel}"`);
+    const rootSettings = content.split(/^[ \t]*\[/m, 1)[0];
+    if (/^[ \t]*model_provider[ \t]*=[ \t]*["']antigravity_local["']/m.test(rootSettings)) {
+      content = createActiveCodexConfig(content, {
+        port: UI_PORT, model: targetModel, catalogPath: CATALOG_PATH, bearerToken: runtime.settings.clientKey,
+      });
       await atomicWrite(configPath, content);
     }
   }
@@ -3097,44 +3206,53 @@ async function switchCodexModel(modelRequested) {
   const preparedConfig = path.join(CODEX_HOME_DIR, "config.toml");
   if (fsSync.existsSync(preparedConfig)) {
     let content = await fs.readFile(preparedConfig, "utf8");
-    content = content.replace(/^\s*model\s*=\s*"[^"]*"/m, `model = "${targetModel}"`);
+    content = createActiveCodexConfig(content, {
+      port: UI_PORT, model: targetModel, catalogPath: CATALOG_PATH, bearerToken: runtime.settings.clientKey,
+    });
     await atomicWrite(preparedConfig, content);
   }
 
+  if (activeBackup) {
+    const backupDir = activeBackup;
+    const manifest = await readJson(path.join(backupDir, "manifest.json"), null);
+    if (!manifest) throw new Error("Codex backup manifest is incomplete");
+    await updateSnapshotState(backupDir, manifest, "active", {
+      selectedModel: targetModel,
+      applied: { ...manifest.applied, "config.toml": await hashFile(configPath) },
+    });
+  }
+  runtime.settings.defaultModel = targetModel;
+  await saveSettings();
   await writeProxyConfig();
   addLog("codex", `已将 Codex 当前模型快速切换为 ${targetModel}`);
   return { status: "ok", model: targetModel };
 }
 
-async function restoreCodexConfig({ skipIfInactive = false } = {}) {
+function restoreCodexConfig(options = {}) {
+  return serializeCodexConfig(() => restoreCodexConfigUnlocked(options));
+}
+
+async function restoreCodexConfigUnlocked() {
   const liveHome = path.resolve(liveCodexHomePath());
   const backupDir = path.resolve(runtime.settings.codexActiveBackup || "");
   const backupRoot = path.resolve(ACTIVE_BACKUP_ROOT);
-  if (skipIfInactive && !runtime.settings.codexActiveBackup) {
+  if (!runtime.settings.codexActiveBackup) {
     return { restored: false, skipped: true, liveHome, backupDir };
   }
-  if (runtime.settings.codexActiveBackup && backupDir.startsWith(`${backupRoot}${path.sep}`)) {
-    try {
-      let manifest = await readJson(path.join(backupDir, "manifest.json"), null);
-      if (manifest) {
-        manifest = await updateSnapshotState(backupDir, manifest, "restoring");
-        await restoreSnapshot(backupDir, manifest);
-        await updateSnapshotState(backupDir, manifest, "restored");
-      }
-    } catch (err) {
-      addLog("codex", `还原快照时出现非致命告警: ${err.message}，已自动继续执行官方环境恢复`, "warn");
-    }
+  if (!backupDir.startsWith(`${backupRoot}${path.sep}`)) {
+    throw new Error("Codex 备份目录不合法，拒绝恢复；原备份记录已保留");
   }
-  try {
-    await syncThreadProvider(liveHome, "openai");
-    await cleanForeignReasoningItems(path.join(liveHome, "sessions"));
-    await cleanForeignReasoningItems(path.join(liveHome, "archived_sessions"));
-  } catch (err) {
-    addLog("codex", `清理与同步会话历史时跳过: ${err.message}`, "warn");
+  let manifest = await readJson(path.join(backupDir, "manifest.json"), null);
+  if (!manifest?.liveHome || path.resolve(manifest.liveHome) !== liveHome) {
+    throw new Error("Codex 备份清单缺失或目录不匹配，无法恢复；原备份记录已保留");
   }
+  await verifySnapshot(backupDir, manifest);
+  manifest = await updateSnapshotState(backupDir, manifest, "restoring");
+  await restoreCodexSnapshot(backupDir, manifest);
+  await updateSnapshotState(backupDir, manifest, "restored");
   runtime.settings.codexActiveBackup = "";
   await saveSettings();
-  addLog("codex", "已确认并恢复官方默认配置与纯净会话历史");
+  addLog("codex", "已校验并恢复接管前配置；历史会话未修改");
   return { restored: true, liveHome, backupDir };
 }
 
@@ -3147,6 +3265,9 @@ async function recoverInterruptedTakeover() {
   }
   let manifest = await readJson(path.join(backupDir, "manifest.json"), null);
   if (!manifest) throw new Error("The active Codex backup manifest is missing");
+  if (!manifest.liveHome || path.resolve(manifest.liveHome) !== liveCodexHomePath()) {
+    throw new Error("The active Codex backup does not match the configured Codex Home");
+  }
   if (["restored", "failed-restored", "recovered"].includes(manifest.state)) {
     runtime.settings.codexActiveBackup = "";
     await saveSettings();
@@ -3154,7 +3275,7 @@ async function recoverInterruptedTakeover() {
   }
   if (!["prepared", "applying", "restoring"].includes(manifest.state)) return false;
   const interruptedState = manifest.state;
-  await restoreSnapshot(backupDir, manifest);
+  await restoreCodexSnapshot(backupDir, manifest);
   manifest = await updateSnapshotState(backupDir, manifest, "recovered", {
     recoveryReason: `bridge-started-after-${interruptedState}`,
   });
@@ -3181,7 +3302,11 @@ async function resumeActiveTakeover() {
   }
 }
 
-async function reapplyPreparedCodex() {
+function reapplyPreparedCodex() {
+  return serializeCodexConfig(() => reapplyPreparedCodexUnlocked());
+}
+
+async function reapplyPreparedCodexUnlocked() {
   if (!await proxyHealth()) await startProxy();
   const backupDir = path.resolve(runtime.settings.codexActiveBackup || "");
   const backupRoot = path.resolve(ACTIVE_BACKUP_ROOT);
@@ -3190,23 +3315,34 @@ async function reapplyPreparedCodex() {
   }
   let manifest = await readJson(path.join(backupDir, "manifest.json"), null);
   if (!manifest) throw new Error("Codex backup manifest is incomplete");
+  if (!manifest.liveHome || path.resolve(manifest.liveHome) !== liveCodexHomePath()) {
+    throw new Error("Codex backup does not match the configured Codex Home");
+  }
+  await verifySnapshot(backupDir, manifest);
   manifest = await updateSnapshotState(backupDir, manifest, "applying", { reapplying: true });
   const liveHome = liveCodexHomePath();
   const configPath = path.join(liveHome, "config.toml");
   try {
+    const currentConfig = await fs.readFile(configPath, "utf8").catch((error) => {
+      if (error.code === "ENOENT") return "";
+      throw error;
+    });
     await applyFiles([
-      { path: configPath, data: await fs.readFile(path.join(CODEX_HOME_DIR, "config.toml")) },
+      { path: configPath, data: createActiveCodexConfig(currentConfig, {
+        port: UI_PORT, model: manifest.selectedModel || runtime.settings.defaultModel,
+        catalogPath: CATALOG_PATH, bearerToken: runtime.settings.clientKey,
+      }) },
     ]);
-    await syncThreadProvider(liveHome, "antigravity_local");
     manifest = await updateSnapshotState(backupDir, manifest, "active", {
       reapplying: false,
       reappliedAt: new Date().toISOString(),
       applied: {
+        ...manifest.applied,
         "config.toml": await hashFile(configPath),
       },
     });
   } catch (error) {
-    await restoreSnapshot(backupDir, manifest);
+    await restoreCodexSnapshot(backupDir, manifest);
     await updateSnapshotState(backupDir, manifest, "failed-restored", { failure: error.message });
     runtime.settings.codexActiveBackup = "";
     await saveSettings();
@@ -3250,7 +3386,7 @@ function startCodexProcessWatcher() {
           try {
             if (runtime.settings.codexActiveBackup) {
               await restoreCodexConfig();
-              addLog("codex", "已自动还原为官方 OpenAI 配置与会话历史");
+              addLog("codex", "已自动还原接管前配置；历史会话未修改");
             }
           } catch (restoreErr) {
             addLog("codex", `自动还原官方配置失败: ${restoreErr.message}`, "warn");
@@ -3318,7 +3454,7 @@ async function proxyState() {
   };
 }
 
-const CURRENT_VERSION = "0.5.0";
+const CURRENT_VERSION = APP_VERSION;
 let cachedVersionCheck = { at: 0, result: null };
 
 async function checkAppVersion() {
@@ -3820,11 +3956,13 @@ async function handleApi(request, response, url) {
     result = { ok: true, autoRoundRobin: false, activeAccountId: runtime.settings.activeAccountId };
   } else if (key === "PUT /api/settings") {
     const body = await readBody(request);
-    const next = validateSettings(body);
-    if (await proxyHealth() && next.proxyPort !== runtime.settings.proxyPort) throw new Error("请先停止核心，再修改代理端口");
-    runtime.settings = next;
-    await saveSettings();
-    result = { settings: publicSettings() };
+    result = await serializeCodexConfig(async () => {
+      const next = validateSettings(body);
+      if (await proxyHealth() && next.proxyPort !== runtime.settings.proxyPort) throw new Error("请先停止核心，再修改代理端口");
+      runtime.settings = next;
+      await saveSettings();
+      return { settings: publicSettings() };
+    });
   } else if (key === "POST /api/codex/prepare") {
     const body = await readBody(request);
     result = await prepareCodex(body.model || "");
@@ -3884,22 +4022,6 @@ async function serveStatic(response, pathname) {
   response.end(content);
 }
 
-const SUPPORTED_ANTIGRAVITY_MODELS = new Set([
-  "claude-opus-4-6-thinking",
-  "claude-sonnet-4-6",
-  "gemini-3.6-flash-high",
-  "gemini-3.7-flash-high",
-  "gemini-3-flash",
-  "gemini-3-flash-agent",
-  "gemini-3.1-flash-image",
-  "gemini-pro-agent",
-  "gemini-3.1-pro-low",
-  "gpt-oss-120b-medium",
-  "gemini-3.1-flash-lite",
-  "gemini-3.5-flash-low",
-  "gemini-3.5-flash-extra-low",
-]);
-
 async function handleV1Proxy(request, response, url) {
   if (!await proxyHealth()) {
     try {
@@ -3910,148 +4032,228 @@ async function handleV1Proxy(request, response, url) {
     }
   }
 
-  let bodyBuffer = null;
-  if (["POST", "PUT", "PATCH"].includes(request.method)) {
-    const chunks = [];
-    for await (const chunk of request) chunks.push(chunk);
-    const rawBody = Buffer.concat(chunks).toString("utf8");
-    if (rawBody) {
-      try {
-        const parsed = JSON.parse(rawBody);
-        const activeModel = runtime.settings.defaultModel || "gemini-3.7-flash-high";
-        if (parsed.model && !SUPPORTED_ANTIGRAVITY_MODELS.has(parsed.model)) {
-          addLog("proxy", `[虚拟映射] 自动将模型 ${parsed.model} 重定向为活跃模型 ${activeModel}`);
-          parsed.model = activeModel;
+  return forwardV1Request(request, response, url, {
+    proxyPort: runtime.settings.proxyPort,
+    defaultModel: runtime.settings.defaultModel,
+  });
+}
+
+function proxyHeaders(original) {
+  const headers = { ...original };
+  const hopHeaders = ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"];
+  for (const name of [...hopHeaders, ...String(original.connection || "").split(",")]) {
+    delete headers[name.trim().toLowerCase()];
+  }
+  return headers;
+}
+
+export async function forwardV1Request(request, response, url, {
+  proxyPort,
+  defaultModel = "",
+  collector = globalTelemetryCollector,
+  idleTimeoutMs = 300_000,
+  maxBodyBytes = 32 * 1024 * 1024,
+} = {}) {
+  let proxyReq;
+  let proxyRes;
+  let reqId;
+  let cancelled = false;
+  let upstreamError = null;
+  const fail = (error) => {
+    upstreamError ||= error;
+    if (!cancelled && reqId) collector.failRequest(reqId, error);
+  };
+  const cancel = () => {
+    if (response.writableFinished || upstreamError) return;
+    cancelled = true;
+    if (reqId) collector.cancelRequest(reqId);
+    proxyReq?.destroy();
+    proxyRes?.destroy();
+  };
+  response.once("close", cancel);
+  request.once("aborted", cancel);
+
+  try {
+    let bodyBuffer = null;
+    let requestedModel = "";
+    if (!["GET", "HEAD"].includes(request.method) || request.headers["content-length"] || request.headers["transfer-encoding"]) {
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+        size += chunk.length;
+        if (size > maxBodyBytes) {
+          response.setHeader("Connection", "close");
+          sendJson(response, 413, { error: { message: "请求体超过 Bridge 大小限制", type: "bridge_proxy_error" } });
+          request.resume();
+          return;
         }
-        bodyBuffer = Buffer.from(JSON.stringify(parsed));
-      } catch {
-        bodyBuffer = Buffer.from(rawBody);
+        chunks.push(chunk);
+      }
+      bodyBuffer = Buffer.concat(chunks);
+      if (!request.headers["content-encoding"] || request.headers["content-encoding"] === "identity") {
+        try {
+          const parsed = JSON.parse(bodyBuffer.toString("utf8"));
+          if (parsed && typeof parsed.model === "string") {
+            if (defaultModel && COMMON_MODEL_ALIASES.some((alias) => alias.id === parsed.model)) {
+              parsed.model = defaultModel;
+              bodyBuffer = Buffer.from(JSON.stringify(parsed));
+            }
+            requestedModel = parsed.model;
+          }
+        } catch {} // Invalid JSON and encoded/binary bodies remain byte-for-byte intact.
       }
     }
-  }
+    if (cancelled || response.destroyed) return;
+    const headers = proxyHeaders(request.headers);
+    headers.host = `127.0.0.1:${proxyPort}`;
+    headers["accept-encoding"] = "identity";
+    if (bodyBuffer !== null) headers["content-length"] = String(bodyBuffer.length);
+    reqId = `req_${crypto.randomUUID()}`;
+    collector.beginRequest({ requestId: reqId, model: requestedModel, source: "user" });
 
-  const targetPath = `${url.pathname}${url.search}`;
-  const headers = { ...request.headers, host: `127.0.0.1:${runtime.settings.proxyPort}` };
-  if (bodyBuffer) {
-    delete headers["content-length"];
-    headers["content-length"] = String(Buffer.byteLength(bodyBuffer));
-  }
+    proxyRes = await new Promise((resolve, reject) => {
+      proxyReq = http.request(`http://127.0.0.1:${proxyPort}${url.pathname}${url.search}`, {
+        method: request.method, headers,
+      }, resolve);
+      proxyReq.once("error", (error) => { fail(error); reject(error); });
+      proxyReq.setTimeout(idleTimeoutMs, () => proxyReq.destroy(new Error("上游响应空闲超时")));
+      proxyReq.end(bodyBuffer);
+    });
+    proxyRes.once("error", fail);
+    proxyRes.once("aborted", () => fail(new Error("上游响应意外中断")));
+    const responseHeaders = proxyHeaders(proxyRes.headers);
+    const identityEncoding = !responseHeaders["content-encoding"] || responseHeaders["content-encoding"] === "identity";
+    const isSSE = identityEncoding && /text\/event-stream/i.test(String(responseHeaders["content-type"] || ""));
+    if (isSSE) delete responseHeaders["content-length"];
+    response.writeHead(proxyRes.statusCode, responseHeaders);
+    if (isSSE) response.flushHeaders();
 
-  const reqId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-  let requestedModel = "";
-  try {
-    if (bodyBuffer) {
-      const bObj = JSON.parse(bodyBuffer.toString("utf8"));
-      requestedModel = bObj.model || "";
-    }
-  } catch {}
+    let protocolError = null;
+    let responsesStream = url.pathname.startsWith("/v1/responses");
+    let completed = false;
+    let chatCompleted = false;
+    let finalText = null;
+    const observePayload = (payload, streaming = true, eventName = "") => {
+      if (!payload || typeof payload !== "object") return;
+      collector.setUsage(reqId, payload);
+      const type = payload.type || eventName;
+      const status = payload.response?.status || payload.status;
+      if (String(type).startsWith("response.")) responsesStream = true;
+      if (["error", "response.failed", "response.incomplete"].includes(type) || ["failed", "incomplete", "cancelled"].includes(status) || payload.error) {
+        protocolError ||= new Error(payload.error?.message || payload.response?.error?.message || `上游响应未完成 (${type || status || "error"})`);
+      }
+      if (type === "response.completed") completed = true;
+      if (streaming) {
+        if (["response.output_text.delta", "response.function_call_arguments.delta", "response.custom_tool_call_input.delta", "response.reasoning_summary_text.delta", "response.reasoning_text.delta"].includes(type)) {
+          collector.addOutputText(reqId, payload.delta);
+        }
+        for (const choice of payload.choices || []) {
+          const delta = choice.delta || {};
+          collector.addOutputText(reqId, delta.content);
+          collector.addOutputText(reqId, delta.reasoning_content);
+          collector.addOutputText(reqId, delta.function_call?.arguments);
+          for (const tool of delta.tool_calls || []) collector.addOutputText(reqId, tool.function?.arguments);
+          if (choice.finish_reason) chatCompleted = true;
+        }
+      } else {
+        const texts = [];
+        for (const choice of payload.choices || []) {
+          if (typeof choice.message?.content === "string") texts.push(choice.message.content);
+        }
+        for (const item of payload.output || []) {
+          for (const part of item.content || []) if (part.type === "output_text" && typeof part.text === "string") texts.push(part.text);
+        }
+        finalText = texts.join("");
+      }
+    };
+    const transformEvent = (event) => {
+      const lines = event.split("\n");
+      const isData = (line) => line === "data" || line.startsWith("data:");
+      const data = lines.filter(isData).map((line) => line === "data" ? "" : line.slice(5).replace(/^ /, "")).join("\n");
+      if (data.trim() === "[DONE]") { chatCompleted = true; return event; }
+      let payload;
+      try { payload = JSON.parse(data); } catch { return event; }
+      const eventName = lines.find((line) => line.startsWith("event:"))?.slice(6).trim();
+      observePayload(payload, true, eventName);
+      let changed = false;
+      const cleaned = JSON.stringify(payload, function (key, value) {
+        if (key === "encrypted_content" && this?.type === "reasoning" && typeof value === "string" && value.startsWith("cpa-")) {
+          changed = true;
+          return null;
+        }
+        return value;
+      });
+      if (!changed) return event;
+      let inserted = false;
+      return lines.flatMap((line) => {
+        if (!isData(line)) return [line];
+        if (inserted) return [];
+        inserted = true;
+        return [`data: ${cleaned}`];
+      }).join("\n");
+    };
 
-  globalTelemetryCollector.beginRequest({ requestId: reqId, model: requestedModel, source: "user" });
-  let lastUsagePayload = null;
-  let collectedOutputText = "";
-
-  const proxyReq = http.request(`http://127.0.0.1:${runtime.settings.proxyPort}${targetPath}`, {
-    method: request.method,
-    headers,
-  }, (proxyRes) => {
-    const isSSE = String(proxyRes.headers["content-type"] || "").includes("text/event-stream");
-    if (isSSE) {
-      delete proxyRes.headers["content-length"];
-      response.writeHead(proxyRes.statusCode, proxyRes.headers);
-      let buffer = "";
-      proxyRes.on("data", (chunk) => {
-        const text = chunk.toString("utf8");
-        
-        // 提取文本 delta
-        const deltas = text.match(/"content"\s*:\s*"((?:\\.|[^"\\])*)"/g);
-        if (deltas) {
-          for (const d of deltas) {
-            const m = d.match(/"content"\s*:\s*"((?:\\.|[^"\\])*)"/);
-            if (m && m[1]) {
-              try {
-                const unescaped = JSON.parse(`"${m[1]}"`);
-                globalTelemetryCollector.addOutputText(reqId, unescaped);
-                collectedOutputText += unescaped;
-              } catch {
-                globalTelemetryCollector.addOutputText(reqId, m[1]);
-                collectedOutputText += m[1];
-              }
+    await pipeline(proxyRes, async function* (source) {
+      try {
+        if (isSSE) {
+          const decoder = new StringDecoder("utf8");
+          let buffer = "";
+          let pendingCR = "";
+          const append = (text, final = false) => {
+            text = pendingCR + text;
+            pendingCR = !final && text.endsWith("\r") ? "\r" : "";
+            if (pendingCR) text = text.slice(0, -1);
+            buffer += text.replace(/\r\n?/g, "\n");
+          };
+          for await (const chunk of source) {
+            append(decoder.write(chunk));
+            let boundary;
+            while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+              if (boundary > maxBodyBytes) throw new Error("上游 SSE 事件超过 Bridge 大小限制");
+              yield `${transformEvent(buffer.slice(0, boundary))}\n\n`;
+              buffer = buffer.slice(boundary + 2);
             }
+            if (buffer.length > maxBodyBytes) throw new Error("上游 SSE 事件超过 Bridge 大小限制");
           }
-        }
-
-        // 提取 usage 事件
-        if (text.includes('"usage"') || text.includes('"output_tokens"')) {
-          const lines = text.split("\n");
-          for (const line of lines) {
-            if (line.startsWith("data:") && !line.includes("[DONE]")) {
-              try {
-                const j = JSON.parse(line.slice(5).trim());
-                if (j.usage || j.response?.usage) {
-                  lastUsagePayload = j;
-                  globalTelemetryCollector.setUsage(reqId, j);
-                }
-              } catch {}
-            }
-          }
-        }
-
-        buffer += text;
-        buffer = buffer.replace(/"encrypted_content"\s*:\s*"cpa-[^"]*"/g, '"encrypted_content":null');
-        const lastDouble = buffer.lastIndexOf("\n\n");
-        if (lastDouble !== -1) {
-          const toSend = buffer.slice(0, lastDouble + 2);
-          buffer = buffer.slice(lastDouble + 2);
-          response.write(toSend);
-        }
-      });
-      proxyRes.on("end", () => {
-        if (buffer.length) {
-          response.write(buffer.replace(/"encrypted_content"\s*:\s*"cpa-[^"]*"/g, '"encrypted_content":null'));
-        }
-        if (proxyRes.statusCode >= 200 && proxyRes.statusCode < 300) {
-          globalTelemetryCollector.completeRequest(reqId, { usagePayload: lastUsagePayload, finalText: collectedOutputText });
-        } else {
-          globalTelemetryCollector.failRequest(reqId, new Error(`HTTP ${proxyRes.statusCode}`));
-        }
-        response.end();
-      });
-    } else {
-      response.writeHead(proxyRes.statusCode, proxyRes.headers);
-      let nonSseData = "";
-      proxyRes.on("data", (chunk) => {
-        nonSseData += chunk.toString("utf8");
-        response.write(chunk);
-      });
-      proxyRes.on("end", () => {
-        if (proxyRes.statusCode >= 200 && proxyRes.statusCode < 300) {
-          try {
-            const j = JSON.parse(nonSseData);
-            if (j.usage) lastUsagePayload = j;
-            const text = j.choices?.[0]?.message?.content || "";
-            globalTelemetryCollector.completeRequest(reqId, { usagePayload: lastUsagePayload, finalText: text });
-          } catch {
-            globalTelemetryCollector.completeRequest(reqId, { finalText: nonSseData });
+          append(decoder.end(), true);
+          if (buffer) yield transformEvent(buffer);
+          if (!protocolError && !(responsesStream ? completed : chatCompleted)) {
+            protocolError = new Error("上游 SSE 未发送完成事件");
           }
         } else {
-          globalTelemetryCollector.failRequest(reqId, new Error(`HTTP ${proxyRes.statusCode}`));
+          // ponytail: large media bodies are forwarded without retaining them for optional telemetry.
+          let chunks = [];
+          let size = 0;
+          for await (const chunk of source) {
+            size += chunk.length;
+            if (size <= 1024 * 1024) chunks.push(chunk);
+            else chunks = [];
+            yield chunk;
+          }
+          if (identityEncoding && size <= 1024 * 1024) {
+            try { observePayload(JSON.parse(Buffer.concat(chunks).toString("utf8")), false); } catch {}
+          }
         }
-        response.end();
-      });
+      } catch (error) {
+        fail(error);
+        throw error;
+      }
+    }, response);
+    if (proxyRes.statusCode < 200 || proxyRes.statusCode >= 300) protocolError ||= new Error(`HTTP ${proxyRes.statusCode}`);
+    if (protocolError) collector.failRequest(reqId, protocolError);
+    else collector.completeRequest(reqId, { finalText });
+  } catch (error) {
+    fail(error);
+    proxyReq?.destroy();
+    proxyRes?.destroy();
+    if (!cancelled && !response.destroyed) {
+      if (!response.headersSent) sendJson(response, 502, { error: { message: error.message, type: "bridge_proxy_error" } });
+      else response.destroy(error);
     }
-  });
-
-  proxyReq.on("error", (err) => {
-    globalTelemetryCollector.failRequest(reqId, err);
-    if (!response.headersSent) {
-      sendJson(response, 502, { error: { message: err.message, type: "bridge_proxy_error" } });
-    }
-  });
-
-  if (bodyBuffer) {
-    proxyReq.write(bodyBuffer);
+  } finally {
+    response.off("close", cancel);
+    request.off("aborted", cancel);
   }
-  proxyReq.end();
 }
 
 async function requestHandler(request, response) {

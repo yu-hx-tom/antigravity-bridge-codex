@@ -16,6 +16,8 @@ test("extractOutputTokenUsage correctly extracts token count across diverse resp
   // 4. Missing
   assert.equal(extractOutputTokenUsage({}), null);
   assert.equal(extractOutputTokenUsage(null), null);
+  assert.equal(extractOutputTokenUsage({ usage: { output_tokens: Infinity } }), null);
+  assert.equal(extractOutputTokenUsage({ output_tokens: NaN }), null);
 });
 
 test("estimateOutputTokensFromText estimates token count from text without fake precision", () => {
@@ -142,4 +144,55 @@ test("CASE T8 & T9: Real usage sets estimated=false; missing usage sets estimate
   assert.equal(res2.tokenSource, "tokenizer-estimate");
   assert.equal(res2.estimated, true);
   assert.ok(res2.outputTokens > 0);
+});
+
+test("stream estimates are chunk-independent without retaining generated text", () => {
+  const collector = new TelemetryCollector();
+  collector.beginRequest({ requestId: "chunks" });
+  const text = "Hello 你好😀";
+  for (const chunk of text) collector.addOutputText("chunks", chunk);
+  assert.equal(collector.requests.get("chunks").outputText, undefined);
+  const record = collector.completeRequest("chunks");
+  assert.equal(record.outputTokens, estimateOutputTokensFromText(text));
+  assert.equal(record.outputText, undefined);
+  assert.equal(collector.lastRecord.outputText, undefined);
+});
+
+test("terminal summaries are bounded while aggregates and active requests are preserved", () => {
+  const collector = new TelemetryCollector({ maxCompletedRequests: 3 });
+  collector.beginRequest({ requestId: "active" });
+  for (let n = 0; n < 1000; n++) {
+    collector.beginRequest({ requestId: `completed-${n}` });
+    collector.completeRequest(`completed-${n}`, { finalText: "x".repeat(4000) });
+  }
+  collector.beginRequest({ requestId: "failed", model: "x".repeat(10000) });
+  collector.failRequest("failed", new Error("x".repeat(10000)));
+  collector.beginRequest({ requestId: "cancelled" });
+  collector.cancelRequest("cancelled");
+  assert.equal(collector.requests.size, 4);
+  assert.equal(collector.completedRequestIds.size, 3);
+  assert.equal(collector.requests.get("active").status, "running");
+  assert.equal(collector.requests.get("failed").error.length, 2000);
+  assert.equal(collector.requests.get("failed").model.length, 256);
+  assert.equal(collector.completedRequests, 1000);
+  assert.equal(collector.totalOutputTokens, 1000 * estimateOutputTokensFromText("x".repeat(4000)));
+  collector.completeRequest("completed-999", { finalText: "double count" });
+  collector.completeRequest("completed-0", { finalText: "evicted late event" });
+  collector.addOutputText("completed-999", "late delta");
+  assert.equal(collector.completedRequests, 1000);
+  for (const record of collector.requests.values()) assert.equal(record.outputText, undefined);
+});
+
+test("responses without observable generation time do not inflate weighted speed", () => {
+  let time = 0;
+  const collector = new TelemetryCollector({ clock: () => time });
+  collector.beginRequest({ requestId: "stream" });
+  collector.markFirstOutput("stream");
+  time = 1000;
+  collector.completeRequest("stream", { usagePayload: { output_tokens: 10 } });
+  collector.beginRequest({ requestId: "non-stream" });
+  time = 2000;
+  collector.completeRequest("non-stream", { usagePayload: { output_tokens: 1000 } });
+  assert.equal(collector.totalOutputTokens, 1010);
+  assert.equal(collector.snapshot().avgTokensPerSec, 10);
 });

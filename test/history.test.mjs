@@ -3,16 +3,10 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import { readHistoryInventory } from "../history.mjs";
 
-test("history inventory is read-only and preserves original providers", async (context) => {
-  let DatabaseSync;
-  try {
-    ({ DatabaseSync } = await import("node:sqlite"));
-  } catch {
-    context.skip("node:sqlite is unavailable");
-    return;
-  }
+test("history inventory is read-only and preserves original providers", async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "ag-history-"));
   const databasePath = path.join(home, "state_5.sqlite");
   const database = new DatabaseSync(databasePath);

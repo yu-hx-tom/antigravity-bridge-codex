@@ -143,7 +143,7 @@ sandbox = "elevated"
   assert.match(config, /\[features\]\napps = true/);
   assert.equal(config.match(/^\[windows\]$/gm)?.length, 1);
   assert.equal(config.match(/^sandbox\s*=/gm)?.length, 1);
-  assert.match(config, /\[windows\]\nsandbox = "unelevated"/);
+  assert.match(config, /\[windows\]\nsandbox = "elevated"/);
   assert.doesNotMatch(config, /http:\/\/old/);
   assert.doesNotMatch(config, /openai_base_url/);
 });
@@ -166,4 +166,41 @@ test("fresh model selection prefers Gemini 3.7 Flash High", () => {
     { id: "claude-sonnet-4-6" },
   ];
   assert.equal(chooseDefaultModel(models), "gemini-3.7-flash-high");
+  assert.equal(chooseDefaultModel(models, "claude-sonnet-4-6"), "claude-sonnet-4-6");
+  assert.throws(() => chooseDefaultModel(models, "unavailable-model"), /所选模型不可用/);
+});
+
+test("routing edits preserve nested model choices and reuse an existing Windows table", () => {
+  const config = createActiveCodexConfig('[profiles.other]\nmodel = "keep-other"\nmodel_provider = "other"\n\n[windows]\ncustom = true\n', {
+    port: 8787, model: "gemini-3-flash", catalogPath: "models.json", bearerToken: "fixture",
+  });
+  assert.match(config, /^model_provider = "antigravity_local"/m);
+  assert.match(config, /\[profiles\.other\]\nmodel = "keep-other"\nmodel_provider = "other"/);
+  assert.equal(config.match(/^\[windows\]$/gm).length, 1);
+  assert.match(config, /\[windows\]\n\nsandbox = "unelevated"\ncustom = true/);
+});
+
+test("routing edits leave multiline strings and arrays byte-for-byte intact", () => {
+  const instructions = 'instructions = """\n[guide]\n[model_providers.antigravity_local]\nmodel = "inside the prompt"\n[windows]\nsandbox = "prompt only"\n"""\n';
+  const customValues = "custom_values = [\n  '[literal]',\n  { value = \"[inline] and \\\"quoted\\\"\" },\n]\n";
+  const literal = "notes = '''\n[other-table]\nmodel_provider = 'keep this example'\n'''\n";
+  const source = `${instructions}${customValues}${literal}model = "original-model"\nmodel_provider = "openai"\n[features]\napps = true\n`;
+  const config = createActiveCodexConfig(source, { port: 8787, model: "chosen", catalogPath: "models.json", bearerToken: "fixture" });
+  assert.ok(config.includes(instructions));
+  assert.ok(config.includes(customValues));
+  assert.ok(config.includes(literal));
+  assert.doesNotMatch(config, /model = "original-model"/);
+  assert.match(config, /model = "chosen"/);
+  assert.match(config, /\[features\]\napps = true/);
+  assert.throws(() => createActiveCodexConfig('instructions = """unterminated', { port: 8787, model: "chosen", catalogPath: "models.json" }), /unterminated value/);
+});
+
+test("quoted managed table names and bracket comments are not duplicated", () => {
+  const config = createActiveCodexConfig('["windows"] # keep [bracket comment]\nsandbox = "elevated"\n\n[model_providers . "antigravity_local"]\nbase_url = "old"\n', {
+    port: 8787, model: "chosen", catalogPath: "models.json", bearerToken: "fixture",
+  });
+  assert.match(config, /\["windows"\] # keep \[bracket comment\]\nsandbox = "elevated"/);
+  assert.doesNotMatch(config, /base_url = "old"/);
+  assert.equal(config.match(/\[model_providers\.antigravity_local\]/g).length, 1);
+  assert.doesNotMatch(config, /^\[windows\]$/m);
 });

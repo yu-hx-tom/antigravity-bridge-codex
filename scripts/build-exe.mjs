@@ -15,6 +15,16 @@ import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { validateMihomoReleaseLock } from "../mihomo-core.mjs";
 
+// Validate before touching an existing output directory: this exact runtime is bundled below.
+if (Number(process.versions.node.split(".")[0]) < 24) throw new Error("Node.js 24 or newer is required to build the release");
+const { DatabaseSync } = await import("node:sqlite");
+const runtimeProbe = new DatabaseSync(":memory:");
+try {
+  if (runtimeProbe.prepare("SELECT 1 AS ok").get().ok !== 1) throw new Error("The bundled runtime must support SQLite");
+} finally {
+  runtimeProbe.close();
+}
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const isStaging = process.argv.includes("--staging");
 const outputArg = process.argv.find((arg) => arg.startsWith("--output="));
@@ -211,7 +221,8 @@ const readmeTxt = `Antigravity Codex Bridge 便携运行包
 5. 多端口配置可选择“内置 Mihomo”，勾选最多 5 个节点后点击“一键应用独立通道”。
    内置端口固定为 17892～17896，不会占用西游云的 7892～7896。
 
-全部数据仅在本地 127.0.0.1 回环运行。
+本地管理界面与兼容接口仅监听 127.0.0.1；登录、订阅和模型请求会连接对应远程服务。
+升级请完整退出旧版 Bridge 后再启动新目录，不能只替换 EXE。历史文件不自动迁移或清理；恢复失败时保留备份并明确报错。
 `;
 
 await fs.writeFile(path.join(APP_DIR, "使用说明.txt"), readmeTxt, "utf8");
